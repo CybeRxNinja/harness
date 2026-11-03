@@ -1,6 +1,6 @@
 """Scratch confinement for the suite.
 
-Everything the tests create lives in the PROJECT under .opencode/harness/tmp/
+Everything the tests create lives in the PROJECT under .opencode/temp/
 — never the system temp, where crashed runs used to leave unmanaged junk
 (the 54 leftover `harness-plugin-*` dirs in /tmp that prompted this file).
 Three mechanisms, all project-local:
@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRATCH = REPO_ROOT / ".opencode" / "harness" / "tmp"
+SCRATCH = REPO_ROOT / ".opencode" / "temp"
 
 
 def pytest_configure(config):

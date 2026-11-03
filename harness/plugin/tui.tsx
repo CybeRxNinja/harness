@@ -1,8 +1,8 @@
 // Harness CLI plugin for the opencode TUI.
 //
 // It fills opencode's EXISTING side panel (the `sidebar.content` slot) with a
-// stats/info panel — Window, Tokens, Models, Todo, Workers, Waits, Skills,
-// Agents, Memory — and nothing else moves: no routes, no docked overlay, no replaced
+// stats/info panel — Window, Tokens, Models, Pipeline, Todo, Workers, Waits,
+// Skills, Agents, Memory — and nothing else moves: no routes, no docked overlay, no replaced
 // slots. It is
 // built to read as part of opencode rather than bolted onto it:
 //
@@ -635,6 +635,7 @@ const ACCENT: Record<string, string> = {
   window: "#5fd7ff",
   tokens: "#5f87ff",
   models: "#c77dff",
+  pipeline: "#8bd75f",
   todo: "#5fd75f",
   workers: "#ffd75f",
   waits: "#ff9f5f",
@@ -903,6 +904,131 @@ function stateDb(directory: string): string {
   return `${directory}/.opencode/harness/sessions.db`
 }
 
+/**
+ * Effective stage plan → compact sidebar lines (document: harness/pipeline.py).
+ * Kept narrow on purpose: the row's job is order, skip state, workers and the
+ * trigger set, and detail lines truncate rather than wrap in the panel.
+ */
+function pipelineLines(doc: Rec): string[] {
+  const stages: Rec[] = Array.isArray(doc?.stages) ? doc.stages : []
+  if (!stages.length) return []
+  const source = doc?.sources?.project ? "project"
+    : doc?.sources?.user ? "user" : "defaults"
+  const lines = [`source ${source} · spawns ${Number(doc?.max_spawns ?? 0)}`]
+  // Panel roles are prefixed with their stage; dropping that prefix is what
+  // keeps the plan stage's two workers inside one row (`consultant+reviewer`).
+  const names = (list: unknown[]) => list.map(String)
+    .map((n) => n.replace(/^plan-/, "")).join("+")
+  for (const s of stages) {
+    const id = String(s?.id ?? "?")
+    const order = Number(s?.order ?? lines.length)
+    if (s?.enabled === false) {
+      lines.push(`${order} ${id} · skipped`)
+      continue
+    }
+    let line = `${order} ${id} · ` + (Array.isArray(s?.workers) && s.workers.length
+      ? names(s.workers) : "no spawn")
+    if (Array.isArray(s?.optional) && s.optional.length) line += ` (+${names(s.optional)})`
+    lines.push(line)
+  }
+  const council = (plan: Rec | undefined): string => {
+    const c = plan?.council
+    return c === false ? "off" : c === true ? "always" : "auto"
+  }
+  const plan = stages.find((s) => String(s?.id) === "plan")
+  const triggers = (Array.isArray(doc?.plan_when) ? doc.plan_when : [])
+    .map((t) => String(t?.id ?? t)).filter(Boolean)
+  if (plan?.enabled === false) {
+    lines.push("plan off")
+  } else if (plan?.enabled === true) {
+    lines.push(`plan always · council ${council(plan)}`)
+  } else if (!triggers.length) {
+    lines.push("plan never automatic")
+  } else {
+    lines.push(`plan auto · council ${council(plan)}`)
+    const rest = triggers.length > 2 ? ` (+${triggers.length - 2})` : ""
+    lines.push(`when ${triggers.slice(0, 2).join(", ")}${rest}`)
+  }
+  for (const s of stages) {
+    const note = String(s?.note ?? "").trim()
+    if (note) lines.push(`note ${String(s?.id)}: ${wcut(note, 34)}`)
+  }
+  return lines
+}
+
+/**
+ * The project's effective plan, read ONCE per config state. `harness pipeline
+ * --json` owns defaults, layering and validation; the sidebar only formats its
+ * answer, so the panel can never show a plan the orchestrator was not given.
+ * The key is the directory plus the mtimes of every config file the plan reads
+ * (project file, ancestor overrides, user layer), so editing config refreshes
+ * the row on the next pass without one process per poll.
+ */
+let pipelineCache: { key: string; lines: string[]; value: string } | null = null
+
+function pipelineStamp(directory: string, fs: any): string {
+  if (!fs?.statSync) return ""
+  const parts: string[] = []
+  const stamp = (path: string) => {
+    try {
+      const st = fs.statSync(path)
+      parts.push(`${path}:${st.mtimeMs}:${st.size}`)
+    } catch {
+      /* absent: the plan reads defaults for that layer */
+    }
+  }
+  const home = String(process.env.HOME ?? "")
+  if (process.env.HARNESS_HOME) stamp(`${process.env.HARNESS_HOME}/harness.jsonc`)
+  else if (home) stamp(`${home}/.harness/harness.jsonc`)
+  let cur = directory.replace(/\/+$/, "") || "/"
+  for (let i = 0; i < 40; i++) {
+    stamp(`${cur}/.opencode/harness.jsonc`)
+    if (!home || cur === home) break
+    const up = cur.split("/").slice(0, -1).join("/") || "/"
+    if (up === cur) break
+    cur = up
+  }
+  return parts.join("|")
+}
+
+async function pipelinePlan(directory: string): Promise<{ lines: string[]; value: string }> {
+  let fs: any = null
+  try {
+    fs = await import("node:fs")
+  } catch {
+    fs = null
+  }
+  const key = `${directory}|${pipelineStamp(directory, fs)}`
+  if (pipelineCache !== null && pipelineCache.key === key) return pipelineCache
+  let doc: Rec | null = null
+  await settle((async () => {
+    try {
+      if (typeof Bun === "undefined" || typeof Bun.spawn !== "function") return
+      const proc = Bun.spawn(
+        ["python3", "-m", "harness", "--root", directory, "pipeline", "--json"],
+        { stdout: "pipe", stderr: "ignore" },
+      )
+      const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+      if (code === 0) doc = JSON.parse(text)
+    } catch {
+      /* no python, harness not installed, bad JSON: say unavailable */
+    }
+  })(), SCAN_MS)
+  const got: Rec = (doc as unknown as Rec) || {}
+  const stages = Array.isArray(got.stages) ? got.stages : []
+  const lines = stages.length ? pipelineLines(got) : []
+  const out = {
+    lines: lines.length ? lines
+      : ["`harness pipeline` answered nothing — run it from a shell"],
+    value: stages.length
+      ? `${stages.length} stage${stages.length === 1 ? "" : "s"} · ` +
+        `${Number(got.max_spawns ?? 0)} spawns`
+      : "unavailable",
+  }
+  pipelineCache = { key, ...out }
+  return out
+}
+
 const HarnessTui = {
   id: "harness",
 
@@ -1072,6 +1198,11 @@ const HarnessTui = {
       todos: [] as string[],
       todosDone: 0,
       todosFromProject: false,
+      // The project's effective stage plan: detail lines plus the one-line
+      // header value (stages + spawn budget). Read from `harness pipeline
+      // --json`; see pipelinePlan().
+      pipeline: [] as string[],
+      pipelineValue: "",
       workers: [] as string[],
       workersActive: 0,
       waits: [] as string[],
@@ -1890,6 +2021,18 @@ const HarnessTui = {
           data.lastRisk = state.lastRisk
           data.skillsUsed = state.skillsUsed
         }
+        // The stage plan is data, not a prompt constant (harness/pipeline.py):
+        // Python owns the defaults and the project layer, and this row shows
+        // exactly the document the orchestrator reads at task start. Cached by
+        // config mtime, so a normal poll costs a couple of stat() calls.
+        try {
+          const plan = await pipelinePlan(directory)
+          data.pipeline = plan.lines
+          data.pipelineValue = plan.value
+        } catch {
+          data.pipeline = ["pipeline unavailable — `harness pipeline` did not answer"]
+          data.pipelineValue = "unavailable"
+        }
         if (typeof ctx?.vcs?.status === "function") {
           data.vcsKnown = true
           try {
@@ -2309,7 +2452,7 @@ const HarnessTui = {
       value: () => string
       lines: () => string[]
       empty: string
-      /** Hide the whole row when there is nothing to say (empty Todo/Workers/Memory). */
+      /** No data yet: render the row muted instead of dropping it (see quiet below). */
       hide?: () => boolean
       /** Optional value colour — the Window row tints itself by pressure. */
       valueFg?: () => string
@@ -2343,9 +2486,11 @@ const HarnessTui = {
        */
       action?: () => void
     }) => {
-      // A section with nothing in it is noise, not honesty: an empty Workers
-      // row or "0 facts" Memory is exactly the clutter the panel must drop.
-      if (safeCall(`row:${props.id}.hide`, () => props.hide?.() ?? false, false)) return null
+      // Empty sections stay visible but muted, so a missing section never
+      // reads as a broken plugin: the row keeps its place and stays
+      // clickable, and expanding it shows the "nothing here yet" detail
+      // (props.empty). Only the colours go quiet.
+      const quiet = safeCall(`row:${props.id}.hide`, () => props.hide?.() ?? false, false)
       return (
       <box flexDirection="column">
         <box flexDirection="row" minWidth={0}>
@@ -2372,10 +2517,10 @@ const HarnessTui = {
           <text fg={isOpen(props.id) ? props.accent : th.muted} flexShrink={0} wrapMode="none">
             {isOpen(props.id) ? "▾" : "▸"}
           </text>
-          <text fg={rowIconFg(props.id, props.accent)} flexShrink={0} wrapMode="none">
+          <text fg={quiet ? th.muted : rowIconFg(props.id, props.accent)} flexShrink={0} wrapMode="none">
             {props.icon}
           </text>
-          <text fg={th.base} bold flexShrink={0} wrapMode="none" truncate>
+          <text fg={quiet ? th.muted : th.base} bold flexShrink={0} wrapMode="none" truncate>
             {props.label}
           </text>
           <text flexGrow={1} wrapMode="none" truncate>
@@ -2387,12 +2532,14 @@ const HarnessTui = {
               : null
             if (Array.isArray(parts)) {
               return parts.map((p) => (
-                <text fg={p.fg ?? th.muted} flexShrink={0} wrapMode="none">
+                <text fg={quiet ? th.muted : (p.fg ?? th.muted)} flexShrink={0} wrapMode="none">
                   {String(p.text ?? "")}
                 </text>
               ))
             }
-            const vfg = safeCall(`row:${props.id}.valueFg`, () => props.valueFg?.() ?? props.accent, props.accent)
+            const vfg = quiet
+              ? th.muted
+              : safeCall(`row:${props.id}.valueFg`, () => props.valueFg?.() ?? props.accent, props.accent)
             return (
               <text fg={vfg} flexShrink={0} wrapMode="none">
                 {String(safeCall(`row:${props.id}.value`, props.value, "") ?? "")}
@@ -2842,6 +2989,37 @@ const HarnessTui = {
                   }}
                   empty="(none used in this session)"
                 />
+                {/* The project's stage plan, not this session's todo: the
+                    orchestrator reads the same document at task start, so the
+                    panel shows the order it is following (and any SKIPPED
+                    stage) instead of a prompt constant nobody can inspect. */}
+                <Row
+                  id="pipeline"
+                  icon="≡"
+                  accent={ACCENT.pipeline}
+                  label="Pipeline"
+                  value={() => {
+                    void view.rev
+                    return data.pipelineValue || "…"
+                  }}
+                  lines={() => {
+                    void view.rev
+                    return data.pipeline
+                  }}
+                  hide={() => {
+                    void view.rev
+                    return !data.pipeline.length
+                  }}
+                  empty="(reading the stage plan…)"
+                  // The stage number carries the flow; everything after it is
+                  // explanation and reads muted, like the other rows.
+                  lineParts={(l) => {
+                    const head = l.slice(0, 2)
+                    return /^\d/.test(l)
+                      ? segs([[head, ACCENT.pipeline], [l.slice(2), th.muted]])
+                      : segs([[l, th.muted]])
+                  }}
+                />
                 <Row
                   id="todo"
                   icon="◧"
@@ -3150,7 +3328,7 @@ const HarnessTui = {
         render: () => (
           // Calm when collapsed, stronger once rows are open — colour only.
           <text fg={openCount() ? th.base : th.muted} wrapMode="none" truncate>
-            {`harness · ${openCount() ? `${openCount()} expanded` : "click a row"}`}
+            {`harness · live${openCount() ? ` · ${openCount()} expanded` : " · click a row"}`}
           </text>
         ),
       })

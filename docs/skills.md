@@ -71,9 +71,10 @@ picks is honoured either way.
 ## Getting more skills (`harness skills add`)
 
 Curated sources: `harness skills sources`. Each entry names the repo, the
-subdirectory its skills live in and its licence; the five packs named as
+subdirectory its skills live in and its licence; the six packs named as
 starting points are all there (obra/superpowers, addyosmani/agent-skills,
-morluto/rea, Shubhamsaboo/awesome-llm-apps, K-Dense-AI/scientific-agent-skills).
+morluto/rea, Shubhamsaboo/awesome-llm-apps, K-Dense-AI/scientific-agent-skills,
+kalil0321/reverse-api-engineer).
 
 ```
 harness skills sources                      # what is curated, with licences

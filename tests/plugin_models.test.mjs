@@ -106,12 +106,22 @@ describe("models_route formatting", () => {
 
   it("keeps the failed and unchecked verdicts", () => {
     const text = routeLines([
-      { role: "deep", pin: "acme/x#high", tier: "strong", health: "failed", reason: "provider.quota: no credits" },
+      { role: "deep", pin: "acme/x#high", tier: "strong", health: "failed",
+        reason: "provider.quota: no credits", source: "manual" },
       { role: "explore", pin: "freeco/tiny-free#low", tier: "cheap", health: "unverified", free: true },
     ]);
     assert.match(text, /NOT WORKING: provider\.quota/);
     assert.match(text, /unchecked/);
     assert.match(text, /Do not dispatch: deep/);
+    assert.match(text, /manual model is never substituted/);
+
+    // An auto-mode row that starved did not lose a manual pin: do not tell the
+    // orchestrator the owner's model was at fault.
+    const auto = routeLines([
+      { role: "deep", pin: "acme/x#high", tier: "strong", health: "failed", reason: "no route" },
+    ]);
+    assert.match(auto, /Do not dispatch: deep — report the role blocked\./);
+    assert.doesNotMatch(auto, /manual model is never substituted/);
   });
 
   it("shows a pin's cross-topic council record when it has one", () => {

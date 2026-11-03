@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRATCH = REPO_ROOT / ".opencode" / "harness" / "tmp"
+SCRATCH = REPO_ROOT / ".opencode" / "temp"
 
 
 def _tui_text():
@@ -87,7 +87,7 @@ def test_every_row_has_an_icon_and_a_literal_hex_accent():
     start = tui.index("const ACCENT: Record<string, string> = {")
     block = tui[start:tui.index("\n}", start)]
     pairs = dict(re.findall(r'(\w+): "(#[0-9a-fA-F]{6})"', block))
-    rows = ("next", "window", "tokens", "models", "todo", "workers", "waits", "files", "skills", "agents", "memory")
+    rows = ("next", "window", "tokens", "models", "pipeline", "todo", "workers", "waits", "files", "skills", "agents", "memory")
     assert set(rows) <= set(pairs), f"missing accents: {set(rows) - set(pairs)}"
     for row_id in rows:
         region = _row(tui, row_id)

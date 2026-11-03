@@ -114,6 +114,31 @@ def test_doctor_reports_an_installed_plugin_as_ok(tmp_path, monkeypatch):
     assert "STALE" not in out["checks"]["plugin"]
 
 
+def test_doctor_catches_a_default_model_the_gateways_do_not_serve(tmp_path, monkeypatch):
+    """A configured default that is not in the synced list cannot start a
+    session (the machine shipped with gpt-6.1-terra -> HTTP 400). Doctor must
+    say so instead of reporting a healthy install."""
+    cfg = tmp_path / "cfg"
+    d = cfg / "opencode" / "plugins" / "harness"
+    d.mkdir(parents=True)
+    (d / "server.ts").write_bytes((_shipped() / "harness.ts").read_bytes())
+    (d / "tui.tsx").write_bytes((_shipped() / "tui.tsx").read_bytes())
+    (cfg / "opencode" / "opencode.json").write_text('{"model": "acme/gone"}')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HARNESS_HOME", str(home))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": 1, "models": ["acme/good"]}))
+
+    from harness.doctor import run
+    out = run(tmp_path)
+    assert out["ok"] is False
+    assert out["checks"]["user_model"] == "acme/gone"
+    assert "not in the synced model list" in out["checks"]["user_model_note"]
+
+
 def test_doctor_measures_the_current_db_location(tmp_path, monkeypatch):
     from harness.paths import state_file
     db = state_file(tmp_path, "sessions.db")

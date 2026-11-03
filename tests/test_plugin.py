@@ -10,7 +10,18 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUN = shutil.which("bun")
+if not BUN:  # the official installer's location, not on every PATH
+    _bun = Path.home() / ".bun" / "bin" / "bun"
+    BUN = str(_bun) if _bun.exists() else None
 NODE = shutil.which("node")
+
+# The native-tool surface the plugin registers, in registration order. One list,
+# used by both the smoke test and the degradation matrix, so adding a tool never
+# leaves a stale count behind (the suite skipped without bun and drifted).
+ALL_TOOLS = [
+    "skills_list", "skill_view", "memory_recall", "models_status",
+    "models_route", "pipeline", "panel_route", "council", "risk_check",
+    "secret_exec", "todowrite", "todoread", "wait"]
 
 # Loads the plugin exactly like opencode's plugin host does (default export +
 # setup(ctx)) against a recording stub context, then exercises the executors.
@@ -144,12 +155,12 @@ const file = process.argv[2]
 const plug: any = (await import(file)).default
 
 // Scratch confinement: every fixture dir lives in the PROJECT under
-// .opencode/harness/tmp/ (cwd is REPO_ROOT — the runner sets it), never the
+// .opencode/temp/ (cwd is REPO_ROOT — the runner sets it), never the
 // system temp, where these used to pile up unmanaged. fixture() tracks them
 // so the reaper at the end can remove all of them even though `drift` is
 // block-scoped; a crashed run is swept by tests/conftest.py.
 const SCRATCH = (() => {
-  const base = resolve(process.cwd(), ".opencode", "harness", "tmp")
+  const base = resolve(process.cwd(), ".opencode", "temp")
   mkdirSync(base, { recursive: true })
   return base
 })()
@@ -206,10 +217,10 @@ const s = makeCtx(dir)
 const tmpdirBefore = String(process.env.TMPDIR ?? "")
 await plug.setup(s.ctx)
 // executable proof of temp confinement: setup() must retarget the process
-// tree's TMPDIR into a .opencode/harness/tmp/ path (children inherit it)
+// tree's TMPDIR into a .opencode/temp/ path (children inherit it)
 const tmpdirConfined =
   String(process.env.TMPDIR ?? "") !== tmpdirBefore &&
-  String(process.env.TMPDIR ?? "").includes(join(".opencode", "harness", "tmp"))
+  String(process.env.TMPDIR ?? "").includes(join(".opencode", "temp"))
 const tools: any = Object.fromEntries(s.tools.map((t: any) => [t.name, t]))
 const call = async (name: string, input?: any, context?: any): Promise<string> => {
   try {
@@ -222,6 +233,30 @@ const call = async (name: string, input?: any, context?: any): Promise<string> =
 
 const out: any = {}
 out.tmpdirConfined = tmpdirConfined
+// the full registration list: the degradation cases assert against THIS
+// instead of a hard-coded number, so a new tool cannot silently skew them
+out.toolCount = s.tools.length
+out.toolNames = s.tools.map((t: any) => t.name)
+// temp redirect: opencode's shell tool runs the SAME input object the
+// execute.before hook received, so the hook rewrites a system temp path in
+// place — the exact /tmp/scratchpad case that defeated TMPDIR confinement
+{
+  const before = s.hooks["tool:execute.before"]
+  const probe: any = { tool: "shell", sessionID: "ses_probe", id: "call_redirect",
+    input: { command: "mkdir -p /tmp/opencode/scratchpad && cd /tmp/opencode/scratchpad" } }
+  await before(probe)
+  out.tempRedirect = String(probe.input.command)
+  // a NAME that merely starts with /tmp is not the temp dir: leave it alone
+  const keep: any = { tool: "shell", sessionID: "ses_probe", id: "call_keep",
+    input: { command: "cat /tmpfile && echo ok" } }
+  await before(keep)
+  out.tempKeep = String(keep.input.command)
+  // and another tool's input is never rewritten
+  const rd: any = { tool: "read", sessionID: "ses_probe", id: "call_read",
+    input: { filePath: "/tmp/notes.txt" } }
+  await before(rd)
+  out.tempReadUntouched = String(rd.input.filePath)
+}
 out.seedCount = s.skills.filter((x: any) => String(x.id).startsWith("harness-")).length
 // activation is idempotent: a reload must not duplicate the seeds
 const before = s.skills.length
@@ -799,7 +834,7 @@ def _srv_text():
 
     HARNESS_SRV_PATH overrides the path so the fusion tests can run
     unmodified against a pristine copy (e.g. `git show HEAD:` output staged
-    in .opencode/harness/tmp/) for failing-first proof; the product tree is
+    in .opencode/temp/) for failing-first proof; the product tree is
     never touched. Mirrors test_tui.py's _tui_text().
     """
     import os
@@ -816,7 +851,7 @@ def _tui_text():
 
     HARNESS_TUI_PATH overrides the path so the cold-scan pins can run
     unmodified against a pristine copy (e.g. `git show HEAD:` output staged
-    in .opencode/harness/tmp/) for failing-first proof; the product tree is
+    in .opencode/temp/) for failing-first proof; the product tree is
     never touched. Mirrors _srv_text() and test_tui.py's _tui_text().
     """
     import os
@@ -1226,7 +1261,7 @@ def test_tui_todo_row_reads_the_harness_space_without_auto_expanding():
     assert 'open.add("waits")' in tui
 
     # several rows may be open, so the footer reports how many
-    assert "`${openCount()} expanded`" in tui
+    assert "${openCount()} expanded" in tui
 
 
 def test_models_route_answers_with_working_free_and_the_dispatch_field():
@@ -1311,9 +1346,18 @@ def test_plugin_features(tmp_path):
     out = json.loads(r.stdout.strip().splitlines()[-1])
 
     # temp confinement: plugin setup() must point the process tree's TMPDIR
-    # at a .opencode/harness/tmp/ path so children (bun/node caches, LSP
+    # at a .opencode/temp/ path so children (bun/node caches, LSP
     # servers, agent tools) write inside the project, never the system temp
     assert out["tmpdirConfined"] is True, out.get("tmpdirConfined")
+    # ...and a command that hardcodes the system temp is redirected into that
+    # same project dir before the shell runs (TMPDIR cannot reach a typed path)
+    assert "/tmp/" not in out["tempRedirect"], out["tempRedirect"]
+    assert out["tempRedirect"].endswith(".opencode/temp/opencode/scratchpad"), out["tempRedirect"]
+    # two occurrences of the path in the command, each re-rooted once into the
+    # project temp -- a second rewrite would nest the root again and show 6+
+    assert out["tempRedirect"].count(".opencode/temp") == 4, out["tempRedirect"]
+    assert out["tempKeep"] == "cat /tmpfile && echo ok", out["tempKeep"]
+    assert out["tempReadUntouched"] == "/tmp/notes.txt", out["tempReadUntouched"]
 
     # seeding registers every bundled skill once, and reload does not duplicate
     assert out["seedCount"] >= 11, out["seedCount"]
@@ -1384,15 +1428,15 @@ def test_plugin_features(tmp_path):
     # not depend on the lost API still register, one bad editor.add does not
     # sink the other tools, and a drifted DB schema degrades to an answer.
     assert out["degradeNoSkillTransform"] is True
-    assert out["degradeNoSkillTransformTools"] == 8 and out["degradeNoSkillTransformHooks"] == 4
+    assert out["degradeNoSkillTransformTools"] == out["toolCount"] and out["degradeNoSkillTransformHooks"] == 4
     assert out["degradeNoToolTransform"] is True
     assert out["degradeNoToolTransformSeeds"] >= 11 and out["degradeNoToolTransformHooks"] == 4
     assert out["degradeNoToolHook"] is True
-    assert out["degradeNoToolHookTools"] == 8 and out["degradeNoToolHookCondense"] is False
+    assert out["degradeNoToolHookTools"] == out["toolCount"] and out["degradeNoToolHookCondense"] is False
     assert out["degradeNoSessionHook"] is True
-    assert out["degradeNoSessionHookTools"] == 8 and out["degradeNoSessionHookBrief"] is False
+    assert out["degradeNoSessionHookTools"] == out["toolCount"] and out["degradeNoSessionHookBrief"] is False
     assert out["degradePartialAdd"] is True
-    assert out["degradePartialAddTools"] == ["memory_recall", "skills_list", "todoread", "todowrite", "wait"]
+    assert out["degradePartialAddTools"] == sorted(set(ALL_TOOLS) - {"skill_view"})
     assert out["degradeNoList"] is True and out["degradeNoListSeeds"] >= 11
     assert out["degradeSchemaDrift"] == "(nothing recalled — verify from the transcript instead)", out["degradeSchemaDrift"]
     assert out["degradeSchemaDriftBrief"] == 0
@@ -1411,18 +1455,14 @@ def test_plugin_setup_registers_through_ctx(tmp_path):
     assert out["id"] == "harness"
     assert out["returned"] is None, "setup must not return a hooks object"
     assert out["hooks"] == ["tool:execute.after", "session:compaction", "session:context", "tool:execute.before"]
-    assert [t["name"] for t in out["tools"]] == [
-        "skills_list", "skill_view", "memory_recall", "models_route",
-        "risk_check", "todowrite", "todoread", "wait"]
+    assert [t["name"] for t in out["tools"]] == ALL_TOOLS
     for t in out["tools"]:
         assert t["input"] == "object" and t["execute"] == "function"
         # codemode:false == exposed as a direct tool (the v2 default hides it
         # in the Code Mode catalog, where calling it by name fails)
         assert t["direct"] is True, f"{t['name']} is not a direct tool"
     # every executor answers with a content string (the v2 tool result shape)
-    assert set(out["execs"]) == {
-        "skills_list", "skill_view", "memory_recall", "models_route",
-        "risk_check", "todowrite", "todoread", "wait"}
+    assert set(out["execs"]) == set(ALL_TOOLS)
     assert all(v == "string" for v in out["execs"].values()), out["execs"]
     # bundled seeds are registered in opencode's skill shape
     assert out["skills"], "no skills seeded"
@@ -2021,7 +2061,10 @@ def test_tui_usage_counts_subagent_sessions():
 FAMILY_IDS = r"""
 const file = process.argv[2]
 const src = await Bun.file(file).text()
-const start = src.indexOf("function asArray")
+// start at the module constant the helpers close over: slicing from asArray
+// left FAM_CAP undefined and the executable check died on the extraction, not
+// on the code
+const start = src.indexOf("const FAM_CAP = 24")
 const end = src.indexOf("const HarnessTui = {")
 if (start < 0 || end <= start) throw new Error("helper slice markers missing from tui.tsx")
 // the helpers are TypeScript: runtime eval parses JS, so transpile the slice
@@ -2281,7 +2324,7 @@ def _skill_src():
 
     HARNESS_SKILLS_SRC overrides the dir so this pin can run unmodified
     against a pristine copy (e.g. `git archive HEAD harness/data/skills`
-    staged in .opencode/harness/tmp/) for failing-first proof; the product
+    staged in .opencode/temp/) for failing-first proof; the product
     tree is never touched. Mirrors _srv_text()/test_tui.py's _tui_text().
     """
     import os
@@ -2399,7 +2442,7 @@ def _srv_path():
     """Absolute path of the server entrypoint under test (HARNESS_SRV_PATH aware).
 
     The bun stubs below import the plugin by PATH, so failing-first proof against
-    a pristine copy (`git show HEAD:` staged in .opencode/harness/tmp/) has to go
+    a pristine copy (`git show HEAD:` staged in .opencode/temp/) has to go
     through the same override _srv_text() reads. The product tree is never touched.
     """
     override = os.environ.get("HARNESS_SRV_PATH")

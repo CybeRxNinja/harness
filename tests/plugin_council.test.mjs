@@ -8,10 +8,13 @@ const { councilLines, councilArgs, councilAnswers } = await import(
 const DOC = {
   topic: "plan-auth",
   round: 2,
+  model: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
   seats: [
     {
       role: "panel-lead",
-      pin: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free#high",
+      pin: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free#max",
+      model: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+      variant: "max",
       tier: "strong",
       free: true,
       strengths: ["reasoning", "code"],
@@ -23,8 +26,10 @@ const DOC = {
     },
     {
       role: "panel-skeptic",
-      pin: "opencode/beam-free#high",
-      tier: "mid",
+      pin: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free#medium",
+      model: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+      variant: "medium",
+      tier: "strong",
       strengths: ["review"],
       released: "",
       wins: 0,
@@ -34,53 +39,43 @@ const DOC = {
       reason: "provider.quota: no credits",
     },
   ],
-  retired: [
-    { role: "panel-peer", pin: "acme/old-model", reason: "lost 2 in a row" },
-  ],
-  model_replaced: [
-    { role: "panel-peer", old: "acme/old-model", new: "acme/new-model",
-      reason: "retired by council vote" },
-  ],
-  collusion: [
-    { pair: ["panel-peer", "panel-skeptic"], rounds: [1, 2],
-      retired: "opencode/beam-free#high" },
-  ],
   verdict: {
-    round: 2, role: "panel-lead", pin: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free#high",
+    round: 2, role: "panel-lead", pin: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free#max",
     wins: 2, ballots: 3, voters: 3,
   },
   warnings: ["ignored vote 'x': no seat"],
 };
 
 describe("council formatting", () => {
-  it("shows strengths, release, record, retirement and swaps", () => {
+  it("shows the model, variant, profile and vote record", () => {
     const text = councilLines(DOC);
-    assert.match(text, /council plan-auth · round 2 · 2 seat\(s\)/);
-    assert.match(text, /round 2 verdict: panel-lead \(kilo\/nvidia\/nemotron-3-ultra-550b-a55b:free#high\) took 2\/3 win\(s\) from 3 voter\(s\)/);
+    assert.match(text, /council plan-auth · round 2 · 2 variant seat\(s\) of kilo\/nvidia\/nemotron-3-ultra-550b-a55b:free/);
+    assert.match(text, /round 2 verdict: panel-lead \(kilo\/nvidia\/nemotron-3-ultra-550b-a55b:free#max\) took 2\/3 win\(s\) from 3 voter\(s\)/);
+    assert.match(text, /variant max/);
+    assert.match(text, /variant medium/);
     assert.match(text, /reasoning\+code/);
     assert.match(text, /released 2026-08-01/);
-    assert.match(text, /W2\/L0 streak \+2/);
-    assert.match(text, /W0\/L2 streak -2/);
+    assert.match(text, /W2\/L0/);
+    assert.match(text, /W0\/L2/);
     assert.match(text, /NOT WORKING: provider\.quota/);
-    assert.match(text, /retired panel-peer: acme\/old-model \(lost 2 in a row\)/);
-    assert.match(text, /swapped panel-peer: acme\/old-model → acme\/new-model/);
-    assert.match(text, /collusion: panel-peer \+ panel-skeptic voted for each other in 2 round\(s\)/);
-    assert.match(text, /→ retired opencode\/beam-free#high/);
     assert.match(text, /warning: ignored vote/);
     assert.doesNotMatch(text, /undefined/);
+    assert.doesNotMatch(text, /retired|collusion|swapped/);
   });
 
-  it("tells the orchestrator how the survival round works", () => {
+  it("tells the orchestrator to cross-check the variants blind", () => {
     const text = councilLines(DOC);
+    assert.match(text, /same question independently/);
+    assert.match(text, /scores the others anonymously/);
     assert.match(text, /never judges its own answer/);
-    assert.match(text, /Two straight losses retire it/);
     assert.match(text, /voter>target=win\|loss\|tie/);
-    assert.match(text, /collusion bloc/);
+    assert.match(text, /fewer than two voters/);
   });
 
   it("answers instead of throwing on an empty roster", () => {
     assert.match(councilLines({ seats: [] }), /council has no seats/);
     assert.match(councilLines({}), /council has no seats/);
+    assert.match(councilLines({ seats: [] }), /models\.model/);
   });
 });
 

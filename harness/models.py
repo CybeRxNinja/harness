@@ -6,12 +6,15 @@ Two jobs:
   configured default unless a `provider/model` is explicit. Unchanged.
 - `route()` — which `provider/model#variant` each worker role should run on.
 
-The second exists because one model for every job is wrong in both directions:
-recon and mechanical reading run fine on a cheap (often free) model, while
-review, planning and security need the strong one. opencode's subagent tool has
-no model parameter (the model comes from the agent definition), so routing means
-pinning `model:` per agent at install time; the orchestrator then picks the
-agent whose model fits the job.
+Manual mode is the owner's choice: `models.model` is one `provider/model` and
+only the per-role reasoning `variant` changes (explore low, general medium,
+plan/review high, panel-lead max). Auto mode (no `models.model`) keeps the tier
+router: recon and mechanical reading run fine on a cheap (often free) model,
+while review, planning and security need the strong one. An explicit per-role
+`model` wins in either mode and bypasses the tier envelope. opencode's subagent
+tool has no model parameter (the model comes from the agent definition), so
+routing means the orchestrator passes the pin per dispatch; install-time pins
+are the opt-in fallback (`models.pin_agents`).
 
 Sources of truth, cheapest first:
 
@@ -30,6 +33,7 @@ inherit the session model), never a surprise network call.
 """
 from __future__ import annotations
 
+import datetime
 import fnmatch
 import json
 import os
@@ -47,6 +51,7 @@ AVAILABLE_TTL_S = 7 * 24 * 3600
 REGISTRY_TTL_S = 7 * 24 * 3600
 PROBE_MARK = "Reply with exactly: OK"
 PROBE_OK = "OK"
+BENCH_STALE_DAYS = 90  # after this the curated benchmark table wants a refresh
 
 
 # ---------------------------------------------------------------------------
@@ -159,8 +164,9 @@ def _standing_rank(stats: dict | None) -> tuple[int, int]:
     """(demote, promote) bands from a pin's cross-topic council record.
 
     Deliberately conservative: three decided ballots and a two-vote net lead.
-    One loss is noise, and a topic's own survival rule already handles streaks;
-    routing should not chase a single bad debate.
+    One loss is noise, and routing should not chase a single bad debate. This
+    steers auto mode only; a manual pin is the owner's choice regardless of the
+    ledger.
     """
     stats = stats or {}
     wins = int(stats.get("wins") or 0)
@@ -457,6 +463,10 @@ def models_status(cfg: dict, project: str | Path = ".",
         warnings.append(f"last sync failed: {str(data.get('error'))[:120]}")
     if avail and not strong_free_verified:
         warnings.append("no verified strong free model — free strong work may fail")
+    bench_days = _bench_age_days()
+    if avail and bench_days > BENCH_STALE_DAYS:
+        warnings.append(f"benchmark table is {bench_days}d old — refresh "
+                        "harness/data/model-benchmarks.json from the benchmark sites")
     for row in recent:
         if row["health"] == "failed":
             warnings.append(f"recent model failed: {row['model']}: {row['reason'][:100]}")
@@ -485,6 +495,8 @@ def models_status(cfg: dict, project: str | Path = ".",
 
 _PATTERNS: list[dict] | None = None
 _EXCLUDE: list[str] = []
+_BENCH_PATTERNS: list[dict] | None = None
+_BENCH_AS_OF = ""
 
 # What each worker is good at, so a free model that can code outranks a free
 # model that cannot (a music model and a 501B chat model are both "free").
@@ -492,6 +504,8 @@ ROLE_STRENGTHS: dict[str, tuple[str, ...]] = {
     "explore": ("recon", "code"),
     "librarian": ("research", "reasoning"),
     "quick": ("recon", "code"),
+    "general": ("code", "reasoning"),
+    "debugger": ("code", "reasoning"),
     "test-engineer": ("code", "tests"),
     "code-reviewer": ("review", "code"),
     "security-auditor": ("security", "review"),
@@ -518,6 +532,38 @@ def _patterns() -> list[dict]:
         except Exception:
             _PATTERNS, _EXCLUDE = [], []
     return _PATTERNS
+
+
+def _benchmarks() -> tuple[list[dict], str]:
+    """(patterns, as_of) from the shipped harness/data/model-benchmarks.json.
+
+    Curated benchmark evidence, refreshed by editing the file — nothing here
+    fetches at route time. First matching pattern wins. An entry's `tier`
+    overrides the curated pattern tier when the sites contradict it, and its
+    `score` settles equal-fit candidates at rank time. Same shape as
+    `_patterns()`, same cache lifetime.
+    """
+    global _BENCH_PATTERNS, _BENCH_AS_OF
+    if _BENCH_PATTERNS is None:
+        try:
+            data = json.loads((Path(__file__).resolve().parent / "data" /
+                               "model-benchmarks.json").read_text())
+            _BENCH_PATTERNS = [p for p in (data.get("patterns") or [])
+                               if isinstance(p, dict) and p.get("match")]
+            _BENCH_AS_OF = str(data.get("as_of") or "")
+        except Exception:
+            _BENCH_PATTERNS, _BENCH_AS_OF = [], ""
+    return _BENCH_PATTERNS, _BENCH_AS_OF
+
+
+def _bench_age_days() -> int:
+    """Days since the benchmark table's `as_of`; 0 when unreadable."""
+    _, as_of = _benchmarks()
+    try:
+        return max(0, (datetime.date.today() -
+                       datetime.date.fromisoformat(as_of)).days)
+    except Exception:
+        return 0
 
 
 def excluded(model_id: str) -> bool:
@@ -564,6 +610,20 @@ def classify(model_id: str, reg: dict | None = None) -> dict:
             if "free" in pat:
                 free = bool(pat["free"]) or free
             break
+    # Curated benchmark evidence (model-benchmarks.json): a tier entry wins
+    # over the pattern because the sites contradict it; a score entry grades
+    # the model for rank tie-breaks. Unbenchmarked models keep the pattern.
+    bench, bench_source = None, ""
+    for pat in _benchmarks()[0]:
+        if fnmatch.fnmatch(low, str(pat.get("match", "")).lower()):
+            try:
+                bench = int(pat["score"]) if pat.get("score") is not None else None
+            except Exception:
+                bench = None
+            if str(pat.get("tier") or "") in ("cheap", "mid", "strong"):
+                tier = str(pat["tier"])
+            bench_source = str(pat.get("source") or "")
+            break
     if not tier:
         tier = ("cheap" if inp <= 1.0 else "mid" if inp <= 5.0 else "strong") \
             if known_cost else "mid"
@@ -580,6 +640,8 @@ def classify(model_id: str, reg: dict | None = None) -> dict:
         "reasoning": bool(meta.get("reasoning")),
         "tool_call": bool(meta.get("tool_call", True)),
         "strengths": merged,
+        "score": bench,
+        "bench": bench_source,
         "released": str(meta.get("released") or ""),
         "knowledge": str(meta.get("knowledge") or ""),
         "deprecated": status == "deprecated",
@@ -653,16 +715,19 @@ def model_health(model_id: str, ttl_s: int = 1800,
                  ledger: dict | None = None) -> tuple[str, str]:
     """ok | failed | dead | unchecked for one model, from the last probes.
 
-    A provider-level failure (quota, auth, no route) retires every model behind
-    that provider, so `models list` can answer "which of these actually work"
-    without spending a request. Otherwise the newest probe of any variant of
-    the model decides. `unchecked` is honest: nothing has proven it either way.
+    A provider-level failure (auth, or a quota scoped to this model's price
+    class) retires every model it covers, so `models list` can answer "which of
+    these actually work" without spending a request. Otherwise the newest probe
+    of any variant of the model decides. `unchecked` is honest: nothing has
+    proven it either way.
     """
     ledger = load_health() if ledger is None else ledger
     prov = str(model_id).partition("/")[0]
     pstate, prow = health_state(f"__prov__:{prov}", ttl_s, ledger)
     if pstate == "failed":
-        return "dead", str((prow or {}).get("reason") or "")
+        scope = str((prow or {}).get("scope") or "all")
+        if _scope_blocks(scope, bool(classify(str(model_id))["free"])):
+            return "dead", str((prow or {}).get("reason") or "")
     failed_reason = ""
     for pin, row in ledger.items():
         if str(pin).startswith("__") or not isinstance(row, dict):
@@ -825,29 +890,57 @@ def role_routes(cfg: dict) -> dict:
     return dict(((cfg.get("models") or {}).get("routes") or {}))
 
 
-# Only failures that describe the PROVIDER itself retire every model behind it.
-# `provider.no-route`/`provider.not-found` name one withdrawn model; treating
-# them as provider-wide death hid every healthy sibling behind that gateway.
-DEAD_PROVIDER_ERRORS = ("provider.quota", "provider.auth", "provider.unauthorized",
-                        "provider.invalid-request")
+# Only failures that describe the ACCOUNT behind the provider retire models
+# behind it. `provider.no-route`/`provider.not-found` name one withdrawn model;
+# so does `provider.invalid-request` ("Model is unavailable", an oversized
+# max_tokens, an HTTP 400) — treating any of them as provider-wide death hid
+# every healthy sibling behind that gateway. `provider.quota` is scoped further
+# by `_mark_provider`: a paid model out of credits says nothing about that
+# gateway's free models (kilo's own message: "add credits, or switch to a free
+# model").
+DEAD_PROVIDER_ERRORS = ("provider.quota", "provider.auth", "provider.unauthorized")
+
+
+def _scope_blocks(scope: str, free: bool) -> bool:
+    """Whether a provider-level failure row covers this price class."""
+    if scope == "paid":
+        return not free
+    if scope == "free":
+        return free
+    return True  # "all", and legacy rows written before scope existed
 
 
 def _provider_dead(model: str, ttl: int, ledger: dict) -> tuple[bool, str]:
     state, row = health_state(f"__prov__:{str(model).partition('/')[0]}", ttl, ledger)
-    return state == "failed", str((row or {}).get("reason") or "")
+    if state != "failed":
+        return False, ""
+    scope = str((row or {}).get("scope") or "all")
+    if not _scope_blocks(scope, bool(classify(str(model))["free"])):
+        return False, ""
+    return True, str((row or {}).get("reason") or "")
 
 
 def _mark_provider(ledger: dict, pin: str, res: dict) -> None:
-    """A provider-wide failure (no credits, bad token, no route) retires the
-    whole provider for this TTL — probing its next 40 models would only repeat
-    the same error."""
+    """Record a failure that is about the PROVIDER, not one model.
+
+    Auth/unauthorized retire every model behind the gateway. A quota error is
+    scoped to the failing pin's own price class — a paid model out of credits
+    does not prove the free models behind the same gateway are down (or vice
+    versa), so the next check skips only that class, never the siblings.
+    """
     prov = str(pin).partition("/")[0]
     err = str(res.get("error") or "")
     if res.get("ok"):
         ledger.pop(f"__prov__:{prov}", None)
-    elif any(k in err for k in DEAD_PROVIDER_ERRORS):
-        ledger[f"__prov__:{prov}"] = {"ok": False, "reason": err[:160],
-                                     "checked_at": int(time.time())}
+        return
+    if not any(k in err for k in DEAD_PROVIDER_ERRORS):
+        return
+    scope = "all"
+    if "provider.quota" in err:
+        free = bool(classify(str(pin).partition("#")[0]).get("free"))
+        scope = "free" if free else "paid"
+    ledger[f"__prov__:{prov}"] = {"ok": False, "reason": err[:160],
+                                  "checked_at": int(time.time()), "scope": scope}
 
 
 def _ranked(role: str, spec: dict, pool: list[dict], reg: dict,
@@ -889,25 +982,34 @@ def _ranked(role: str, spec: dict, pool: list[dict], reg: dict,
     def rank(m: dict) -> tuple:
         fit = len(role_fit & set(m.get("strengths") or []))
         # Tier distance leads: a fallback tier is only reached when the wanted
-        # one has nothing left. Cheap work then takes the free model (that is
-        # the point of cheap); mid/strong work takes the most capable one and
-        # price breaks ties. A verified model outranks all of it — see below.
+        # one has nothing left. Within a tier, `prefer_free` takes the free
+        # model first (all free models cost the same), then role fit and the
+        # curated benchmark grade decide capability. A verified model outranks
+        # all of it — see below.
         dist = _tier_distance(tier_wanted, str(m.get("tier") or "mid"))
+        # Curated benchmark grade settles equal-fit candidates: a ranked model
+        # outranks one no site ranks yet, and a higher grade leads. This is
+        # the only place benchmark numbers steer selection; tier and fit stay
+        # the capability floor.
+        score = -(int(m["score"]) if m.get("score") is not None else 0)
         # The council's cross-topic record: a proven debate loser drops behind
         # every neutral peer of its tier (fit does not save it), while a proven
         # winner only breaks a fit tie — capability and price still lead.
         demote, promote = _standing_rank(m.get("standing"))
-        # Release date is the LAST tiebreak: newer wins only when tier, fit,
-        # price and context are equal. It never overrides capability.
-        if tier_wanted == "cheap":
-            return (dist, demote, 0 if (m["free"] and prefer_free) else 1, -fit,
-                    promote, m["cost_out"], m["cost_in"],
-                    -int(m.get("context") or 0),
-                    -_released_key(m.get("released")), m["model"])
-        return (dist, demote, -fit, promote,
-                0 if (m["free"] and prefer_free) else 1, m["cost_out"],
-                m["cost_in"], -int(m.get("context") or 0),
-                -_released_key(m.get("released")), m["model"])
+        # Among candidates equal on tier, fit, grade and council record, a
+        # gateway this machine actually called in the last day leads: the same
+        # model on a proven gateway is worth more than on one nobody called
+        # (models.dev dates disagree per gateway — kilo listed Beam as
+        # 2025-08-26 while cloudflare listed the identical weights as
+        # 2026-10-05, which handed the seat to an unused gateway). Release
+        # date then breaks what is left (old models age worst), and cost and
+        # context break the rest.
+        return (dist, demote, 0 if (m["free"] and prefer_free) else 1, -fit,
+                score, promote,
+                -int((m.get("quota") or {}).get("calls_24h") or 0),
+                -_released_key(m.get("released")),
+                m["cost_out"], m["cost_in"], -int(m.get("context") or 0),
+                m["model"])
 
     book = standing()
     ranked: list[tuple[dict, str, dict]] = []
@@ -962,9 +1064,15 @@ def route(cfg: dict, roles: list[str] | None = None,
     # a half-empty candidate walk (`--roles deep` once reported a paid
     # unverified model while the full route answered with another). One
     # check, one answer, whichever slice you ask for.
+    manual_model = str(cfgm.get("model") or "").strip()
     for role, spec in role_routes(cfg).items():
         spec = spec if isinstance(spec, dict) else {}
-        ranked, note = _ranked(role, spec, pool, reg, prefer_free, ttl, ledger, quotas)
+        pinned_model = str(spec.get("model") or manual_model or "").strip()
+        # A manual pin is the owner's decision, not a routing candidate: the
+        # tier envelope below must not drop it (a strong model pinned to a
+        # cheap role used to disappear and the role went out unpinned).
+        effective = {**spec, "model": pinned_model} if pinned_model else spec
+        ranked, note = _ranked(role, effective, pool, reg, prefer_free, ttl, ledger, quotas)
         # Do not route into a provider whose published window is already spent
         # while another candidate has room. If every candidate is exhausted,
         # keep one and say so (a note, never a silent 429).
@@ -988,6 +1096,34 @@ def route(cfg: dict, roles: list[str] | None = None,
                                           "no reachable model — every provider is down; "
                                           "`harness models check` shows why")})
             continue
+        if pinned_model:
+            chosen, state, entry = ranked[0]
+            reason = str((entry or {}).get("reason") or "")
+            origin = ("pinned by config" if spec.get("model")
+                      else "owner model from models.model")
+            if note and note != "pinned by config":
+                origin = f"{origin}; {note}"
+            if state == "failed":
+                origin = f"{origin} — probe failed: {reason or 'no reason'}"
+            rows.append({
+                "role": role,
+                "wanted_tier": str(spec.get("tier") or chosen["tier"]),
+                "tier": chosen["tier"], "model": chosen["model"],
+                "variant": chosen["variant"], "pin": chosen["pin"],
+                "free": chosen["free"],
+                "provider": chosen.get("provider") or chosen["model"].partition("/")[0],
+                "quota": chosen.get("quota") or {},
+                "quota_note": chosen.get("quota_note") or "",
+                "cost_in": chosen["cost_in"], "cost_out": chosen["cost_out"],
+                "context": chosen.get("context", 0),
+                "strengths": chosen.get("strengths") or [],
+                "health": state,
+                "checked_at": int((entry or {}).get("checked_at") or 0),
+                "reason": reason, "fallback": "", "fallback_pin": "",
+                "source": "role" if spec.get("model") else "manual",
+                "note": origin,
+            })
+            continue
         wanted_tier = str(spec.get("tier") or "mid")
         usable = [r for r in ranked if not _unusable(r[1], r[2])]
         # Selection envelope: tier-distance <= 1. A cheap verified model is
@@ -998,7 +1134,11 @@ def route(cfg: dict, roles: list[str] | None = None,
             chosen, state, entry = within[0]
             if chosen["tier"] != wanted_tier and not note:
                 note = f"no {wanted_tier} model available — using {chosen['tier']}"
-            fallback_row = next((r for r in within[1:] if r[0]["model"] != chosen["model"]), None)
+            # The backup must survive the primary's provider dying: a model on
+            # a DIFFERENT provider, never the same weights on a twin gateway.
+            fallback_row = next((r for r in within[1:]
+                                 if r[0].get("provider") != chosen.get("provider")),
+                                None)
             fallback = fallback_row[0]["pin"] if fallback_row else ""
             rows.append({
                 "role": role, "wanted_tier": wanted_tier,
@@ -1088,6 +1228,8 @@ def route(cfg: dict, roles: list[str] | None = None,
             cand = classify(row["model"], reg)
             row["released"] = cand.get("released") or ""
             row["knowledge"] = cand.get("knowledge") or ""
+            row["score"] = cand.get("score")
+            row["bench"] = cand.get("bench") or ""
             if not row.get("strengths"):
                 row["strengths"] = list(cand.get("strengths") or [])
     if want:
@@ -1114,7 +1256,8 @@ def check_roles(cfg: dict, roles: list[str], project: str | Path = ".") -> list[
     then report. A role already verified inside the TTL is not re-probed (a
     check is a real request, not a ping). A provider that answers with quota or
     auth is retired for the TTL, so the next round skips it instead of probing
-    its neighbours one by one.
+    its neighbours one by one. A manual pin is the exception: only that exact
+    `model#variant` is probed, then reported, never substituted.
     """
     cfgm = cfg.get("models") or {}
     reg = registry()
@@ -1129,11 +1272,33 @@ def check_roles(cfg: dict, roles: list[str], project: str | Path = ".") -> list[
     ledger = load_health()
     out: list[dict] = []
     routes = role_routes(cfg)
+    manual_model = str(cfgm.get("model") or "").strip()
     for role in roles:
         spec = routes.get(role)
         if not isinstance(spec, dict):
             continue
+        pinned_model = str(spec.get("model") or manual_model or "").strip()
+        if pinned_model:
+            # The owner chose this model: verify exactly this pin and never
+            # walk another model as a substitute. A fresh failure is left as
+            # recorded; a stale/unverified pin gets one real request.
+            variant = variant_for(pinned_model, str(spec.get("variant") or ""),
+                                  reg, trust=True)
+            pin = pin_for(pinned_model, variant)
+            state, _entry = health_state(pin, ttl, ledger)
+            if state in ("ok", "failed"):
+                continue
+            res = _probe(pin, cwd, timeout_s)
+            ledger[pin] = {"ok": res["ok"], "reason": res["reason"],
+                           "cost": res["cost"], "checked_at": int(time.time())}
+            _mark_provider(ledger, pin, res)
+            out.append({"pin": pin, **res})
+            continue
         probed: set[str] = set()
+        # Twin gateways serve the same weights: once one copy fails, the next
+        # copy repeats the failure and burns the whole gateway (the exact loop
+        # that kept probing Nemotron 3 Ultra on kilo -> opencode -> openrouter).
+        failed_upstreams: set[str] = set()
         ok = False
         wanted = str(spec.get("tier") or "mid")
         for _round in range(2):
@@ -1149,7 +1314,8 @@ def check_roles(cfg: dict, roles: list[str], project: str | Path = ".") -> list[
             # per tier (so a dead strong tier still gets a mid, then a cheap).
             wanted_cands = [r for r in ranked
                             if r[0]["tier"] == wanted and r[1] != "ok"
-                            and r[0]["pin"] not in probed]
+                            and r[0]["pin"] not in probed
+                            and upstream_key(r[0]["model"]) not in failed_upstreams]
             if wanted_cands:
                 cands = wanted_cands[:1]
             else:
@@ -1157,6 +1323,8 @@ def check_roles(cfg: dict, roles: list[str], project: str | Path = ".") -> list[
                 seen_tiers: set[str] = set()
                 for r in ranked:
                     if r[1] == "failed" or r[0]["pin"] in probed:
+                        continue
+                    if upstream_key(r[0]["model"]) in failed_upstreams:
                         continue
                     if r[0]["tier"] in seen_tiers:
                         continue
@@ -1176,6 +1344,7 @@ def check_roles(cfg: dict, roles: list[str], project: str | Path = ".") -> list[
                 if res["ok"]:
                     ok = True
                     break
+                failed_upstreams.add(upstream_key(cand["model"]))
             if ok:
                 break
     if out:
@@ -1402,6 +1571,13 @@ def panel_pool(cfg: dict, size: int = 3, roles: list[str] | None = None,
             seats[role] = {**old, "requirement": _requirement(role, spec)}
             continue
         _add(role, cand, state, entry, _requirement(role, spec))
+        # The seat MOVED: its old upstream is free again unless another seat
+        # (kept or re-seated) still holds it. Keeping it reserved starved the
+        # refresh — a displaced free seat then found no free candidate and was
+        # re-seated on a paid gateway the account could not reach.
+        old_up = upstream_key(str(old.get("pin") or "").partition("#")[0], index)
+        if all(s["upstream"] != old_up for s in seats.values()):
+            used.discard(old_up)
         old_state, old_entry = prior_state.get(role, ("drifted", {}))
         swaps.append({"role": role, "old": str(old.get("pin") or ""),
                       "new": cand["pin"],
@@ -1438,8 +1614,18 @@ def panel_pool(cfg: dict, size: int = 3, roles: list[str] | None = None,
 
     for role in fresh:
         spec = routes.get(role) or {}
-        cand, state, entry = _panel_pick(role, spec, pool, reg, cfg, used,
-                                         exclude=exclude)
+        # A fresh seat obeys the same tier envelope as a re-resolved one: a
+        # VERIFIED cheap model (health band 0) used to outrank an unverified
+        # strong model (band 1), so a strong panelist was seated on a 32-point
+        # nano while the strong free family was skipped. Only when nothing in
+        # the envelope is left does the seat accept a weaker voice rather than
+        # starve.
+        cand, state, entry = _panel_pick(
+            role, spec, pool, reg, cfg, used,
+            rule_req=_requirement(role, spec), exclude=exclude)
+        if cand is None:
+            cand, state, entry = _panel_pick(role, spec, pool, reg, cfg, used,
+                                             exclude=exclude)
         if cand is not None:
             _add(role, cand, state, entry, _requirement(role, spec))
 

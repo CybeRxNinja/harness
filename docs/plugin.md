@@ -39,7 +39,10 @@ All five are registered through the v2 plugin context from `setup(ctx)`:
    (`harness/data/skills/<category>/<name>/SKILL.md`) into opencode's skill store
    so they're loadable by id without editing `opencode.json`.
 2. **Native tools** — `ctx.tool.transform` adds
-   `skills_list`/`skill_view`/`memory_recall` plus `todowrite`/`todoread` and
+   `skills_list`/`skill_view`/`memory_recall`, the routing/market tools
+   (`models_status`, `models_route`, `panel_route`, `council`, `pipeline`),
+   `risk_check`,
+   `secret_exec`, plus `todowrite`/`todoread` and
    `wait` as *direct* tools (`options: { codemode: false }`; the v2 default is
    Code-Mode-only, where a by-name call fails with "No tool named … is currently
    available"). They read local disk + SQLite directly (no gateway, no extra

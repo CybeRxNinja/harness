@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 from .paths import project_config_file, state_file
+from .pipeline import DEFAULT_PIPELINE, effective as _pipeline_plan
 
 USER_ONLY_KEYS = ("secrets", "token", "trusted_project_dirs", "mcp_env_allowlist", "security")
 
@@ -38,14 +39,15 @@ DEFAULT_CONFIG: dict = {
     "memory": {"enabled": True, "cap_lines": 200, "retention_days": 30,
                "max_facts": 2000},
     "mcp": {"servers": {}},
-    # Worker routing. Roles are the subagent names minus `harness-`; each gets
-    # the cheapest model of its tier that the install can reach (free first),
-    # and a variant only when models.dev says the model supports it. Generated
-    # agent files intentionally carry NO `model:` by default: the orchestrator
-    # passes `model: <pin>` on every task/subagent dispatch, after a fresh
-    # models_route. `pin_agents: true` is the opt-in fallback for clients that
-    # cannot pass a per-call model.
+    # Worker routing. `model` is the ONE model the owner chose; every role uses
+    # it and only the reasoning variant changes. Leave it empty for the legacy
+    # tier router (auto mode). A role may still override the model itself with
+    # models.routes.<role>.model. Generated agent files carry NO `model:` by
+    # default: the orchestrator passes `model: <pin>` on every task/subagent
+    # dispatch, after a fresh models_route. `pin_agents: true` is the opt-in
+    # fallback for clients that cannot pass a per-call model.
     "models": {
+        "model": "",
         "prefer_free": True,
         "pin_agents": False,
         "fallback_to_verified": True,
@@ -54,6 +56,9 @@ DEFAULT_CONFIG: dict = {
         "check_candidates": 3,
         # one score-only request per council seat in a blind judge pass
         "judge_timeout_s": 120,
+        # the variant council: 2-4 seats, each a different reasoning variant of
+        # models.model (the variant comes from each panel role's route).
+        "council": {"size": 3},
         # the model panel re-syncs at most this often (6h) when one is built
         "sync_ttl_s": 21600,
         # usage ledger retention (tokens/cost only — never message text)
@@ -63,6 +68,8 @@ DEFAULT_CONFIG: dict = {
             "explore": {"tier": "cheap", "variant": "low"},
             "librarian": {"tier": "cheap", "variant": "low"},
             "quick": {"tier": "cheap", "variant": "low"},
+            "general": {"tier": "mid", "variant": "medium"},
+            "debugger": {"tier": "strong", "variant": "high"},
             "test-engineer": {"tier": "mid", "variant": "medium"},
             "code-reviewer": {"tier": "strong", "variant": "high"},
             "security-auditor": {"tier": "strong", "variant": "high"},
@@ -72,12 +79,18 @@ DEFAULT_CONFIG: dict = {
             # Panel roles (one panelist each, distinct upstreams). A lead to
             # chair the topic, a peer at mid to reason about the code path,
             # a skeptic to attack the plan, and an optional cheap edge voice.
+            # The same variants also define the council's 4 variant seats.
             "panel-lead": {"tier": "strong", "variant": "max"},
             "panel-peer": {"tier": "mid", "variant": "high"},
-            "panel-skeptic": {"tier": "strong", "variant": "high"},
+            "panel-skeptic": {"tier": "strong", "variant": "medium"},
             "panel-edge": {"tier": "cheap", "variant": "low"},
         },
     },
+    # The per-project stage plan the orchestrator reads at task start. The
+    # five ids are semantic and always run in this order; a project layer may
+    # disable a stage, change its workers, narrow the planning triggers, set
+    # the council policy and cap the spawn budget. See harness/pipeline.py.
+    "pipeline": DEFAULT_PIPELINE,
     "security": {"shell_allowlist": ["git", "pytest", "python", "python3", "npm",
                                       "npx", "rg", "grep", "ls", "cat", "bun",
                                       "node", "uv"]},
@@ -90,7 +103,7 @@ DEFAULT_CONFIG: dict = {
 # NOTE: there is intentionally no "router" section (retired) and no model
 # chains: every agent inherits the user's configured opencode default model.
 MUTABLE_TOP = {"model_profile", "budgets", "categories", "skills", "memory",
-               "mcp", "compress", "models"}
+               "mcp", "compress", "models", "pipeline"}
 
 # The intent list, with the legacy dict shape (categories.<name>.{reasoning,
 # max_turns}) still accepted so an existing harness.jsonc keeps loading.
@@ -245,6 +258,21 @@ def _validate(cfg: dict) -> None:
     if not isinstance(cfg.get("mcp", {}).get("servers", {}) or {}, dict):
         raise ValueError("mcp.servers must be an object")
     models = cfg.get("models") or {}
+    if not isinstance(models, dict):
+        raise ValueError("models must be an object")
+    chosen = models.get("model")
+    if chosen not in (None, ""):
+        if not isinstance(chosen, str) or "/" not in chosen:
+            raise ValueError("models.model must be a provider/model id")
+    council = models.get("council") or {}
+    if not isinstance(council, dict):
+        raise ValueError("models.council must be an object")
+    if "size" in council:
+        if not isinstance(council["size"], int) or not 2 <= council["size"] <= 4:
+            raise ValueError("models.council.size must be an int from 2 to 4")
+    # The stage plan is validated through the same resolver the CLI and the
+    # plugin read, so a bad project override fails the write, not the session.
+    _pipeline_plan(cfg)
     routes = models.get("routes") or {}
     if not isinstance(routes, dict):
         raise ValueError("models.routes must be an object of role -> {tier|model}")
@@ -257,6 +285,9 @@ def _validate(cfg: dict) -> None:
         model = spec.get("model")
         if model is not None and "/" not in str(model):
             raise ValueError(f"models.routes.{role}.model must be provider/model")
+        variant = spec.get("variant")
+        if variant is not None and not isinstance(variant, str):
+            raise ValueError(f"models.routes.{role}.variant must be a string")
     for key in ("health_ttl_s", "check_timeout_s", "check_candidates", "sync_ttl_s",
                 "judge_timeout_s", "usage_days", "usage_ledger_cap"):
         if key in models and not isinstance(models[key], int):

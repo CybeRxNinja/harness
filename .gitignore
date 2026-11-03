@@ -9,6 +9,9 @@ __pycache__/
 # CONFIG and sits one level up, so it is deliberately NOT ignored.
 .opencode/harness/*
 !.opencode/harness/skills/
+# project temp: what the plugin points TMPDIR/TMP/TEMP at (and the test suite's
+# scratch), created on demand — same posture as the harness state above.
+.opencode/temp/
 # atomic-write temp files: ui-state.json.tmp, harness.jsonc.tmp
 .opencode/**/*.tmp
 .venv/

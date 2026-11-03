@@ -1,5 +1,5 @@
 """TDD target for the topic-scoped model panel (spec:
-.opencode/harness/tmp/panel-feature-spec.md).
+.opencode/temp/panel-feature-spec.md).
 
 T1  the panel role ROUTES alone (config change, before any panel code) make
     route(cfg, roles=['panel-lead']) resolve to a non-empty row.
@@ -204,6 +204,62 @@ def test_t3_failed_pin_is_swapped_to_an_equally_capable_upstream(tmp_path, monke
     assert "panel-lead" in swap_roles and "failed" in out["model_replaced"][0]["reason"]
 
 
+def test_t3_drifted_seat_releases_its_old_upstream(tmp_path, monkeypatch):
+    """A seat that MOVED frees its old upstream for the seat it displaced.
+
+    The drift pass reserves the failing seat's upstream so its substitute
+    cannot land on it. That reservation used to outlive the seat itself: after
+    the drifted skeptic moved onto the lead's upstream, the vacated gateway
+    stayed blocked, so the displaced lead skipped the free strong model there
+    and was re-seated on a paid gateway the account cannot reach.
+    """
+    _home(tmp_path, monkeypatch,
+          ["alpha/inkling-free", "beta/reason-9", "gamma/space-bunny-free",
+           "gamma2/space-bunny-free", "delta/code-40"],
+          {"alpha/inkling-free": (0, 0), "beta/reason-9": (12, 30),
+           "gamma/space-bunny-free": (0, 0), "gamma2/space-bunny-free": (0, 0),
+           "delta/code-40": (12, 30)})
+    from harness import models as M
+    cfg = _cfg()
+    prior = M.panel_pool(cfg, size=3)["panel"]
+    by_role = {r["role"]: r for r in prior}
+    assert by_role["panel-lead"]["pin"].startswith("alpha/"), prior
+    # the seat that holds the other free strong family is the one that drifts
+    moving = next(r["role"] for r in prior if r["pin"].startswith("gamma/"))
+
+    (tmp_path / "home" / "models-health.json").write_text(json.dumps(
+        {by_role[moving]["pin"]: _fail()}))
+    out = M.panel_pool(cfg, size=3, prior={"panel": prior})
+    rows = {r["role"]: r for r in out["panel"]}
+    assert rows[moving]["pin"].startswith("alpha/"), rows  # it moved
+    # the failed pin's upstream holds a STILL-HEALTHY sibling on another
+    # gateway: freeing the upstream lets the displaced lead take it instead of
+    # falling through to the paid model
+    assert rows["panel-lead"]["pin"].startswith("gamma2/"), (
+        "the vacated free upstream must be available to the displaced lead, "
+        f"got {rows['panel-lead']['pin']}")
+    keys = [r["upstream"] for r in out["panel"]]
+    assert len(set(keys)) == len(keys), "the panel stays upstream-distinct"
+
+
+def test_t3_fresh_seat_prefers_strong_over_a_verified_cheap_model(tmp_path, monkeypatch):
+    """Health bands must not outrank the capability envelope for a seat.
+
+    A verified cheap model sits in health band 0 while an unverified strong
+    model sits in band 1; ordering by band alone seated the strong panelist on
+    the cheap model. The seat's requirement is checked first, and only a panel
+    with nothing inside the envelope falls back to a weaker voice.
+    """
+    _home(tmp_path, monkeypatch,
+          ["sun/reason-9", "moon/nano-free"],
+          {"sun/reason-9": (12, 30), "moon/nano-free": (0, 0)},
+          health={"moon/nano-free": _ok()})
+    from harness import models as M
+    out = M.panel_pool(_cfg(), size=3)
+    lead = next(r for r in out["panel"] if r["role"] == "panel-lead")
+    assert lead["pin"] == "sun/reason-9", out["panel"]
+
+
 def test_t3_substitution_rule_shape(tmp_path, monkeypatch):
     """The rule itself: tier within 1 and first-2 strengths intersecting."""
     _panel_meta_home(tmp_path, monkeypatch)
@@ -286,6 +342,31 @@ def test_bundle_written_topic_scoped_under_state(tmp_path, monkeypatch, capsys):
     assert bundle["model_replaced"] == []
     assert all(str(r["pin"]).partition("#")[0] != "supernova/reason-9"
                for r in bundle["panel"])
+
+
+def test_rebuild_probes_the_seats_it_keeps(tmp_path, monkeypatch):
+    """A rebuild must verify its OWN prior seats, not only route candidates.
+
+    Without this an unverified seat survived every rebuild forever — a paid
+    model the account could not reach stayed seated while the free candidates
+    around it were probed and swapped.
+    """
+    _panel_meta_home(tmp_path, monkeypatch)
+    from harness import models as M
+    from harness.cli import panel_bundle
+    monkeypatch.delenv("HARNESS_MOCK", raising=False)
+    monkeypatch.setattr(M, "check_roles", lambda *a, **k: [])
+    probed: list[str] = []
+    monkeypatch.setattr(M, "check",
+                        lambda pins, cfg, root: probed.extend(pins) or [])
+    cfg = _cfg()
+    first, _ = panel_bundle(str(tmp_path), cfg, topic="probe-me")
+    assert probed == [], "first build has no prior seat to verify"
+    pins = [r["pin"] for r in first["panel"]]
+    assert pins
+    probed.clear()
+    panel_bundle(str(tmp_path), cfg, topic="probe-me")
+    assert set(probed) == set(pins), probed
 
 
 def test_bundle_rebuild_records_the_failing_swap_and_carries_history(tmp_path,

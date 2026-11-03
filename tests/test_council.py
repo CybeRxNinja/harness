@@ -1,4 +1,4 @@
-"""The model council: profiles, votes, and the survival rule (two straight losses)."""
+"""The model council: variants of the owner-chosen model, cross-checked by vote."""
 import json
 import os
 import time
@@ -6,14 +6,14 @@ import time
 os.environ["HARNESS_MOCK"] = "1"
 
 
-def _meta(cost_in=0.0, cost_out=0.0, released="", variants=("low", "high")):
+def _meta(cost_in=0.0, cost_out=0.0, released="", variants=("low", "medium", "high", "max")):
     return {"cost": {"input": cost_in, "output": cost_out}, "limit": 128000,
             "reasoning": True, "tool_call": True, "released": released,
             "release_date": released,
             "reasoning_options": [{"type": "effort", "values": list(variants)}]}
 
 
-def _home(tmp_path, monkeypatch, health=None):
+def _home(tmp_path, monkeypatch, health=None, model="supernova/reason-9"):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     monkeypatch.setenv("HARNESS_HOME", str(home))
@@ -25,161 +25,112 @@ def _home(tmp_path, monkeypatch, health=None):
     rows = {
         "supernova/reason-9": _meta(12, 30, "2026-08-01"),
         "midlane/reason-mid": _meta(2, 6, "2026-06-01"),
-        "valeska/reason-clone": _meta(12, 30, "2026-09-01"),
-        "craftland/code-40": _meta(12, 30, "2026-07-01"),
-        "wolftone/reason-8": _meta(12, 30, "2026-05-01"),
-        "openrouter/google/lyria-9": _meta(0, 0),
     }
     (home / "models-available.json").write_text(json.dumps(
         {"refreshed_at": now, "models": list(rows)}))
     providers: dict = {}
-    for model, meta in rows.items():
-        prov, _, mid = model.partition("/")
+    for name, meta in rows.items():
+        prov, _, mid = name.partition("/")
         providers.setdefault(prov, {"models": {}})["models"][mid] = meta
     (home / "models-dev.json").write_text(json.dumps(
         {"refreshed_at": now, "providers": providers}))
-    health = health or {}
-    (home / "models-health.json").write_text(json.dumps(health))
+    (home / "models-health.json").write_text(json.dumps(health or {}))
+    if model:
+        (home / "harness.jsonc").write_text(json.dumps(
+            {"models": {"model": model}}))
     return home
 
 
-def _cfg():
+def _cfg(model="supernova/reason-9"):
     from harness.config import DEFAULT_CONFIG
-    return json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg["models"]["model"] = model
+    return cfg
 
 
 def _ok():
-    return {"ok": True, "reason": "", "cost": 0.0, "checked_at": int(time.time())}
+    return {"ok": True, "reason": "", "cost": 0.0,
+            "checked_at": int(time.time())}
+
+
+def _fail(reason="provider.quota: no credits"):
+    return {"ok": False, "reason": reason, "cost": 0.0,
+            "checked_at": int(time.time())}
 
 
 def _healthy():
-    return {"supernova/reason-9": _ok(), "midlane/reason-mid#high": _ok(),
-            "valeska/reason-clone#high": _ok()}
+    return {f"supernova/reason-9#{v}": _ok()
+            for v in ("low", "medium", "high", "max")}
 
 
-def _build(tmp_path, monkeypatch, health=None):
+def _build(tmp_path, monkeypatch, health=None, size=3):
     _home(tmp_path, monkeypatch, health or _healthy())
     from harness import council as C
-    return C.build(tmp_path, _cfg(), topic="feature-x")
+    return C.build(tmp_path, _cfg(), topic="feature-x", size=size)
 
 
-def test_build_profiles_the_roster_with_strengths_and_release(tmp_path, monkeypatch):
+def test_build_seats_variants_of_the_chosen_model(tmp_path, monkeypatch):
     doc, path = _build(tmp_path, monkeypatch)
     assert path.exists() and json.loads(path.read_text()) == doc
+    assert doc["version"] == 2 and doc["mode"] == "variants"
     assert doc["topic"] == "feature-x" and doc["round"] == 0
+    assert doc["model"] == "supernova/reason-9"
     seats = doc["seats"]
     assert [s["role"] for s in seats] == ["panel-lead", "panel-peer", "panel-skeptic"]
-    assert all("strengths" in s and s["strengths"] for s in seats)
+    assert [s["pin"] for s in seats] == [
+        "supernova/reason-9#max",
+        "supernova/reason-9#high",
+        "supernova/reason-9#medium",
+    ]
+    assert [s["variant"] for s in seats] == ["max", "high", "medium"]
+    assert {s["model"] for s in seats} == {"supernova/reason-9"}
     assert all(s["health"] == "ok" for s in seats)
-    assert len({s["upstream"] for s in seats}) == 3
-    lead = seats[0]
-    assert lead["pin"] == "supernova/reason-9"
-    assert lead["released"] == "2026-08-01"
-    assert set(lead) >= {"role", "pin", "upstream", "health", "tier", "free",
-                         "context", "strengths", "released", "knowledge",
-                         "wins", "losses", "streak", "score", "last_verdict",
-                         "fallback_pin"}
+    assert all(s["strengths"] for s in seats)
+    assert seats[0]["released"] == "2026-08-01"
+    assert set(seats[0]) >= {"role", "pin", "model", "variant", "upstream",
+                             "health", "tier", "free", "context", "strengths",
+                             "released", "knowledge", "wins", "losses",
+                             "streak", "score", "fallback_pin"}
+    assert doc["retired"] == [] and doc["collusion"] == []
+    assert doc["model_replaced"] == []
 
 
-def test_one_loss_does_not_retire_and_a_win_resets_the_streak(tmp_path, monkeypatch):
+def test_size_four_adds_the_low_edge_variant(tmp_path, monkeypatch):
+    doc, _ = _build(tmp_path, monkeypatch, size=4)
+    assert [s["role"] for s in doc["seats"]] == [
+        "panel-lead", "panel-peer", "panel-skeptic", "panel-edge"]
+    assert [s["variant"] for s in doc["seats"]] == ["max", "high", "medium", "low"]
+    assert len({s["pin"] for s in doc["seats"]}) == 4
+
+
+def test_config_size_is_used_when_the_call_omits_one(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch, _healthy())
     from harness import council as C
     cfg = _cfg()
-    C.build(tmp_path, cfg, topic="x")
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=["panel-lead=loss"])
-    lead = next(s for s in doc["seats"] if s["role"] == "panel-lead")
-    assert (lead["losses"], lead["streak"]) == (1, -1) and not doc["retired"]
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=["panel-lead=win"])
-    lead = next(s for s in doc["seats"] if s["role"] == "panel-lead")
-    assert (lead["wins"], lead["streak"], lead["score"]) == (1, 1, 0)
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=["panel-lead=loss"])
-    lead = next(s for s in doc["seats"] if s["role"] == "panel-lead")
-    assert lead["losses"] == 2 and lead["streak"] == -1
-    assert not doc["retired"], "a win between the losses breaks the streak"
+    cfg["models"]["council"]["size"] = 4
+    doc, _ = C.build(tmp_path, cfg, topic="config-size")
+    assert len(doc["seats"]) == 4
 
 
-def test_two_straight_losses_retire_and_replace_on_another_upstream(
-        tmp_path, monkeypatch):
-    _home(tmp_path, monkeypatch, _healthy())
-    from harness import council as C
-    cfg = _cfg()
-    first, _ = C.build(tmp_path, cfg, topic="x")
-    old = first["seats"][0]
-    C.record(tmp_path, cfg, topic="x", votes=[f"{old['role']}=loss:weak"])
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=[f"{old['role']}=loss:still weak"])
-    lead = next(s for s in doc["seats"] if s["role"] == old["role"])
-    assert doc["retired"] and doc["retired"][0]["pin"] == old["pin"]
-    assert "lost 2 in a row" in doc["retired"][0]["reason"]
-    assert lead["pin"] != old["pin"]
-    assert lead["upstream"] != old["upstream"]
-    assert lead["wins"] == lead["losses"] == 0, "a replacement starts clean"
-    swap = [s for s in doc["model_replaced"] if s["role"] == old["role"]][-1]
-    assert swap["old"] == old["pin"] and swap["new"] == lead["pin"]
-    assert "council vote" in swap["reason"]
-    assert doc["round"] == 2
-
-
-def test_a_retired_pin_is_never_reseated(tmp_path, monkeypatch):
+def test_losses_never_retire_a_variant_seat(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch, _healthy())
     from harness import council as C
     cfg = _cfg()
     first, _ = C.build(tmp_path, cfg, topic="x")
-    old = first["seats"][0]
-    C.record(tmp_path, cfg, topic="x", votes=[f"{old['role']}=loss"])
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=[f"{old['role']}=loss"])
+    lead = first["seats"][0]
+    doc = first
     for _ in range(3):
-        doc, _ = C.build(tmp_path, cfg, topic="x")
-        assert all(s["pin"] != old["pin"] for s in doc["seats"]), "retired pin came back"
-    # direct exclusion also holds without any vote history
-    from harness import models as M
-    pin = doc["seats"][0]["pin"]
-    excluded = M.panel_pool(cfg, size=3, exclude={"panel-lead": {pin}})
-    assert all(s["pin"] != pin for s in excluded["panel"] if s["role"] == "panel-lead")
-
-
-def test_history_survives_an_unrelated_rebuild(tmp_path, monkeypatch):
-    _home(tmp_path, monkeypatch, _healthy())
-    from harness import council as C
-    cfg = _cfg()
-    doc, _ = C.build(tmp_path, cfg, topic="x")
-    lead = doc["seats"][0]
-    C.record(tmp_path, cfg, topic="x", votes=[f"{lead['role']}=win"])
-    again, _ = C.build(tmp_path, cfg, topic="x")
-    seat = next(s for s in again["seats"] if s["role"] == lead["role"])
-    assert seat["pin"] == lead["pin"] and seat["wins"] == 1 and seat["streak"] == 1
-
-
-def test_three_losses_without_a_win_also_retire(tmp_path, monkeypatch):
-    _home(tmp_path, monkeypatch, _healthy())
-    from harness import council as C
-    cfg = _cfg()
-    doc, _ = C.build(tmp_path, cfg, topic="x")
-    role = doc["seats"][0]["role"]
-    for _ in range(2):
-        doc, _ = C.record(tmp_path, cfg, topic="x", votes=[f"{role}=loss"])
-    # streak already retired it at 2; prove the alternate rule directly
-    from harness import council as C2
-    path = C2.path(tmp_path, "x")
-    data = json.loads(path.read_text())
-    seat = next(s for s in data["seats"] if s["role"] == role)
-    seat.update({"losses": 3, "wins": 0, "streak": 0})
-    data["retired"] = [r for r in data["retired"] if r["role"] != role]
-    path.write_text(json.dumps(data))
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=[f"{role}=loss"])
-    assert any(r["role"] == role and "no win" in r["reason"]
-               for r in doc["retired"])
-
-
-def test_bad_votes_warn_and_change_nothing(tmp_path, monkeypatch):
-    _home(tmp_path, monkeypatch, _healthy())
-    from harness import council as C
-    cfg = _cfg()
-    first, _ = C.build(tmp_path, cfg, topic="x")
-    doc, _ = C.record(tmp_path, cfg, topic="x",
-                      votes=["not-a-vote", "panel-lead=maybe", "nobody=win"])
-    assert doc["round"] == first["round"]
-    assert len(doc["warnings"]) == 3
+        doc, _ = C.record(tmp_path, cfg, topic="x",
+                          votes=[f"{lead['role']}=loss:weak"])
+    seat = next(s for s in doc["seats"] if s["role"] == lead["role"])
+    assert doc["round"] == 3
+    assert seat["pin"] == lead["pin"] and seat["losses"] == 3
+    assert doc["retired"] == []
     assert [s["pin"] for s in doc["seats"]] == [s["pin"] for s in first["seats"]]
+    # A win resets the streak; no survival rule changes the roster.
+    doc, _ = C.record(tmp_path, cfg, topic="x", votes=[f"{lead['role']}=win"])
+    seat = next(s for s in doc["seats"] if s["role"] == lead["role"])
+    assert seat["wins"] == 1 and seat["streak"] == 1
 
 
 def test_votes_are_attributed_and_self_votes_are_refused(tmp_path, monkeypatch):
@@ -201,86 +152,85 @@ def test_votes_are_attributed_and_self_votes_are_refused(tmp_path, monkeypatch):
     assert target["wins"] == 1 and target["streak"] == 1
 
 
-def test_mutual_wins_in_two_rounds_retire_the_lower_scoring_colluder(
-        tmp_path, monkeypatch):
+def test_history_survives_a_rebuild(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch, _healthy())
     from harness import council as C
     cfg = _cfg()
-    first, _ = C.build(tmp_path, cfg, topic="x")
-    a, b, c = [s["role"] for s in first["seats"]]
-    # a and b award each other a win while c backs b: after two rounds their
-    # scores diverge, so the lower scorer is the one the bloc loses.
-    votes = [f"{a}>{b}=win", f"{b}>{a}=win", f"{c}>{b}=win"]
-    C.record(tmp_path, cfg, topic="x", votes=votes)
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=votes)
-    entry = next(e for e in doc["collusion"] if set(e["pair"]) == {a, b})
-    assert len(entry["rounds"]) == 2
-    assert entry["retired"] == first["seats"][0]["pin"], "the lower scorer is retired"
-    assert any(r["role"] == a and "collusion with" in r["reason"]
-               for r in doc["retired"])
-    seat = next(s for s in doc["seats"] if s["role"] == a)
-    assert seat["pin"] != first["seats"][0]["pin"]
-    assert seat["wins"] == seat["losses"] == 0, "the replacement starts clean"
-    swap = [s for s in doc["model_replaced"] if s["role"] == a][-1]
-    assert swap["reason"] == "retired by collusion"
-    # the verdict is durable: a later rebuild keeps the evidence
+    doc, _ = C.build(tmp_path, cfg, topic="x")
+    lead = doc["seats"][0]
+    C.record(tmp_path, cfg, topic="x", votes=[f"{lead['role']}=win"])
     again, _ = C.build(tmp_path, cfg, topic="x")
-    assert any(set(e["pair"]) == {a, b} for e in again["collusion"])
-    assert all(s["pin"] != first["seats"][0]["pin"]
-               for s in again["seats"] if s["role"] == a)
+    seat = next(s for s in again["seats"] if s["role"] == lead["role"])
+    assert seat["pin"] == lead["pin"] and seat["wins"] == 1 and seat["streak"] == 1
 
 
-def test_phase_roles_narrow_the_round_without_dropping_or_churning_seats(
-        tmp_path, monkeypatch):
+def test_phase_roles_keep_the_full_variant_roster(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch, _healthy())
     from harness import council as C
     cfg = _cfg()
-    first, _ = C.build(tmp_path, cfg, topic="phase")
-    lead, peer = first["seats"][0]["pin"], first["seats"][1]["pin"]
-    phase, _ = C.build(tmp_path, cfg, topic="phase",
+    first, _ = C.build(tmp_path, cfg, topic="phase", size=4)
+    pins = {s["role"]: s["pin"] for s in first["seats"]}
+    phase, _ = C.build(tmp_path, cfg, topic="phase", size=4,
                        roles=["panel-skeptic", "panel-edge"])
-    roles = {s["role"]: s for s in phase["seats"]}
-    assert set(roles) == {"panel-lead", "panel-peer", "panel-skeptic", "panel-edge"}
-    assert roles["panel-lead"]["pin"] == lead
-    assert roles["panel-peer"]["pin"] == peer
-    assert len({s["upstream"] for s in phase["seats"]}) == len(phase["seats"]), \
-        "a phase seat must not claim a carried seat's upstream"
-    again, _ = C.build(tmp_path, cfg, topic="phase",
-                       roles=["panel-skeptic", "panel-edge"])
-    assert {s["role"]: s["pin"] for s in again["seats"]} == \
-        {s["role"]: s["pin"] for s in phase["seats"]}
+    assert {s["role"]: s["pin"] for s in phase["seats"]} == pins
+    assert len(phase["seats"]) == 4
 
 
-def test_collusion_evidence_does_not_retire_a_replacement(tmp_path, monkeypatch):
-    _home(tmp_path, monkeypatch, _healthy())
+def test_failed_variant_is_reported_not_replaced(tmp_path, monkeypatch):
+    health = _healthy()
+    health["supernova/reason-9#max"] = _fail("provider.no-route: unsupported effort")
+    _home(tmp_path, monkeypatch, health)
+    from harness import council as C
+    doc, _ = C.build(tmp_path, _cfg(), topic="broken")
+    lead = next(s for s in doc["seats"] if s["role"] == "panel-lead")
+    assert lead["pin"] == "supernova/reason-9#max"
+    assert lead["health"] == "failed"
+    assert any("panel-lead supernova/reason-9#max failed" in w
+               for w in doc["warnings"])
+    assert doc["model_replaced"] == []
+    assert {s["pin"] for s in doc["seats"]} == {
+        "supernova/reason-9#max", "supernova/reason-9#high",
+        "supernova/reason-9#medium"}
+
+
+def test_a_round_keeps_the_roster_warnings(tmp_path, monkeypatch):
+    """A probe failure is about the SEATED ROSTER, not about one round.
+
+    A vote used to replace the whole warnings list, so the next stage lost the
+    one line saying a variant was already known dead — and could dispatch it
+    with a clean-looking roster.
+    """
+    health = _healthy()
+    health["supernova/reason-9#max"] = _fail("provider.no-route: unsupported effort")
+    _home(tmp_path, monkeypatch, health)
     from harness import council as C
     cfg = _cfg()
-    first, _ = C.build(tmp_path, cfg, topic="x")
-    a, b = [s["role"] for s in first["seats"][:2]]
-    votes = [f"{a}>{b}=win", f"{b}>{a}=win"]
-    C.record(tmp_path, cfg, topic="x", votes=votes)
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=votes)
-    replacement = next(s for s in doc["seats"] if s["role"] == a)
-    assert replacement["pin"] != first["seats"][0]["pin"]
-    retired_before = len(doc["retired"])
-    # the replacement's first mutual round is new evidence, not a 3rd strike
-    doc, _ = C.record(tmp_path, cfg, topic="x", votes=votes)
-    assert len(doc["retired"]) == retired_before
-    assert len(doc["seats"]) == 3
-    assert next(s for s in doc["seats"] if s["role"] == a)["pin"] == replacement["pin"]
+    first, _ = C.build(tmp_path, cfg, topic="keep-warnings")
+    assert any("panel-lead supernova/reason-9#max failed" in w
+               for w in first["warnings"])
+
+    doc, _ = C.record(tmp_path, cfg, topic="keep-warnings",
+                      votes=["panel-peer>panel-lead=win"])
+    assert any("panel-lead supernova/reason-9#max failed" in w
+               for w in doc["warnings"])
+    # the round's own turnout warning lands on top, never instead
+    assert any("one voice" in w for w in doc["warnings"])
 
 
-def test_unattributed_votes_never_trigger_collusion(tmp_path, monkeypatch):
+def test_missing_model_warns_without_seats(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch, model="")
+    from harness import council as C
+    doc, _ = C.build(tmp_path, _cfg(model=""), topic="none")
+    assert doc["seats"] == []
+    assert any("no model" in w.lower() for w in doc["warnings"])
+
+
+def test_sparse_config_still_varies_the_reasoning_depth(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch, _healthy())
     from harness import council as C
-    cfg = _cfg()
-    first, _ = C.build(tmp_path, cfg, topic="x")
-    a, b = [s["role"] for s in first["seats"][:2]]
-    for _ in range(2):
-        doc, _ = C.record(tmp_path, cfg, topic="x",
-                          votes=[f"{a}=win", f"{b}=win"])
-    assert not doc.get("collusion")
-    assert not doc["retired"]
+    doc, _ = C.build(tmp_path, {"models": {"model": "supernova/reason-9"}},
+                     topic="sparse")
+    assert [s["variant"] for s in doc["seats"]] == ["max", "high", "medium"]
 
 
 def test_cli_council_builds_and_records(tmp_path, monkeypatch, capsys):
@@ -289,6 +239,7 @@ def test_cli_council_builds_and_records(tmp_path, monkeypatch, capsys):
     assert main(["--root", str(tmp_path), "models", "council", "--topic", "cli",
                  "--json"]) == 0
     first = json.loads(capsys.readouterr().out)
+    assert first["model"] == "supernova/reason-9"
     role = first["seats"][0]["role"]
     assert main(["--root", str(tmp_path), "models", "council", "--topic", "cli",
                  "--vote", f"{role}=loss", "--json"]) == 0
@@ -348,7 +299,9 @@ def test_votes_feed_the_cross_topic_pin_standing(tmp_path, monkeypatch):
 
 def _fake_judge(captured, fail_pin=""):
     def ask(pin, prompt, cwd, timeout_s):
-        captured.append(prompt)
+        # (pin, prompt): two judge requests run at once, so the fake appends in
+        # COMPLETION order — callers must key expectations by pin, not position.
+        captured.append((pin, prompt))
         if fail_pin and pin == fail_pin:
             return {"ok": False, "reason": "provider.quota: no credits",
                     "cost": 0.0, "text": "", "error": "provider.quota"}
@@ -374,7 +327,7 @@ def test_judge_scores_anonymized_answers_and_records_ballots(tmp_path, monkeypat
     from harness import council as C
     from harness import models as M
     cfg = _cfg()
-    C.build(tmp_path, cfg, topic="judge")
+    built, _ = C.build(tmp_path, cfg, topic="judge")
     captured = []
     monkeypatch.setattr(M, "ask_model", _fake_judge(captured))
     doc, _ = C.judge(tmp_path, cfg, topic="judge", answers=_answers())
@@ -385,12 +338,18 @@ def test_judge_scores_anonymized_answers_and_records_ballots(tmp_path, monkeypat
     assert all(v["voter"] != v["role"] for v in votes), "no seat judges itself"
     assert not any(v["role"] == "panel-lead" for v in votes), \
         "the BAD answer was nobody's best"
-    # Blind: prompts arrive in seat order and each omits that judge's own
-    # answer, so no judge can see (or score) its own text.
+    # Blind: every seat was asked, and each prompt omits that judge's own
+    # answer, so no judge can see (or score) its own text. Keyed by job pin:
+    # with two requests in flight the fakes complete out of seat order, and
+    # that completion order is not a contract — the omission is.
     assert len(captured) == 3
-    assert "BAD plan" not in captured[0] and "GOOD plan" in captured[0]
-    assert "GOOD plan" not in captured[1] and "BAD plan" in captured[1]
-    assert "MEH plan" not in captured[2] and "BAD plan" in captured[2]
+    role_of = {str(s["pin"]): str(s["role"]) for s in built["seats"]}
+    texts = {a["role"]: a["text"] for a in _answers()}
+    assert len(role_of) == 3, role_of
+    for pin, prompt in captured:
+        own = texts[role_of[pin]]
+        assert own not in prompt, (role_of[pin], prompt)
+        assert all(t in prompt for r, t in texts.items() if r != role_of[pin]), prompt
 
 
 def test_judge_needs_two_answers_and_spends_no_request(tmp_path, monkeypatch):
@@ -422,26 +381,19 @@ def test_a_failed_judge_warns_instead_of_inventing_a_vote(tmp_path, monkeypatch)
     assert all(v["voter"] != "panel-lead" for v in votes)
 
 
-def test_judge_ballots_cannot_prove_collusion(tmp_path, monkeypatch):
-    """Independent blind scores are not a voting pact: mutual top picks in two
-    rounds must not retire a seat as colluders."""
+def test_a_two_seat_council_cannot_blind_judge(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch, _healthy())
     from harness import council as C
-    rounds = [
-        {"round": n, "votes": [
-            {"voter": "panel-lead", "role": "panel-peer", "verdict": "win",
-             "source": "judge"},
-            {"voter": "panel-peer", "role": "panel-lead", "verdict": "win",
-             "source": "judge"},
-        ]} for n in (1, 2)
-    ]
-    assert C.detect_collusion(rounds) == []
-    manual = [
-        {"round": n, "votes": [
-            {"voter": "panel-lead", "role": "panel-peer", "verdict": "win"},
-            {"voter": "panel-peer", "role": "panel-lead", "verdict": "win"},
-        ]} for n in (1, 2)
-    ]
-    assert C.detect_collusion(manual), "manual mutual wins are still a bloc"
+    from harness import models as M
+    cfg = _cfg()
+    C.build(tmp_path, cfg, topic="two", size=2)
+    monkeypatch.setattr(M, "ask_model", lambda *a: (_ for _ in ()).throw(
+        AssertionError("a one-other judge cannot rank two answers")))
+    doc, _ = C.judge(tmp_path, cfg, topic="two", size=2,
+                     answers=[{"role": "panel-lead", "text": "A"},
+                              {"role": "panel-peer", "text": "B"}])
+    assert doc["round"] == 0
+    assert any("fewer than two other answers" in w for w in doc["warnings"])
 
 
 def test_cli_judges_answers_from_a_file(tmp_path, monkeypatch, capsys):

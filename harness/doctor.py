@@ -201,6 +201,15 @@ def run(root: Path, verbose: bool = False) -> dict:
     try:
         from . import models as backend
         c["user_model"] = backend.resolve_model("", cfg)
+        # A configured default the gateway list does not carry fails the very
+        # first `opencode` call (gpt-6.1-terra -> HTTP 400 on this machine).
+        # Only judged when a list exists: a never-synced install cannot tell.
+        known = backend.available()
+        if known and c["user_model"] not in known:
+            c["user_model_note"] = ("not in the synced model list — the session "
+                                     "cannot start on it; run `harness models sync` "
+                                     "or point opencode.json at a synced model")
+            out["ok"] = False
     except RuntimeError as e:
         c["user_model"] = f"missing: {e}"
         out["ok"] = False

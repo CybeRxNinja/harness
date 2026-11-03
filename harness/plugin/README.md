@@ -41,10 +41,14 @@ v2. Everything is registered through `ctx`:
 | native tools | `ctx.tool.transform(editor => editor.add({name, description, input, execute, options: {codemode: false}}))` |
 | output condensing | `ctx.tool.hook("execute.after", fn)` |
 | compaction brief | `ctx.session.hook("compaction", fn)` → append to `event.system` |
+| temp confinement | `setup()` points `TMPDIR`/`TMP`/`TEMP` at `<project>/.opencode/temp`; the `execute.before` hook rewrites a hardcoded `/tmp` or `/var/tmp` path in a `shell` input to that dir (the tool runs the same object the hook received) |
 
 Registered tools: `skills_list`, `skill_view`, `memory_recall`, `models_status`,
-`models_route`, `panel_route`, `council`, `risk_check`, `secret_exec`,
-`todowrite`, `todoread`, `wait`. `todowrite`/`todoread` are the plan tools opencode 2.x dropped; they persist
+`models_route`, `pipeline`, `panel_route`, `council`, `risk_check`, `secret_exec`,
+`todowrite`, `todoread`, `wait`. `pipeline` reads the effective stage plan for
+the current project (defaults + the nearest `.opencode/harness.jsonc`); the
+orchestrator calls it once at task start and follows the returned order,
+workers, planning triggers, council policy and spawn budget. `todowrite`/`todoread` are the plan tools opencode 2.x dropped; they persist
 into the harness todo space (`<project>/.opencode/harness/sessions.db` → `todos`,
 keyed by the opencode session id), which is also what the sidebar's Todo row and
 the compaction brief read — and every `todowrite` is **mirrored into opencode's
@@ -68,50 +72,43 @@ levels), so seeding globs `**/SKILL.md`.
 Agent definitions are installed as native `harness-*` Markdown files under
 `~/.config/opencode/agents/`, so the user's own `opencode.json` stays unchanged.
 At activation, the server plugin sets the runtime default agent
-(`ctx.agent.transform(editor => editor.default(...))`); every agent carries no
-model pins: they inherit your opencode default model.
+(`ctx.agent.transform(editor => editor.default(...))`). Agent files carry no
+model pins by default: set `models.model` once and the orchestrator passes that
+same model at each role's reasoning variant on every dispatch.
 
 ## Model council (`council`)
 
-A topic-scoped roster of 2-4 **distinct upstreams**. Each seat carries the
-model's tier, strengths, release date, context, health and win/loss record.
-The orchestrator spawns each seat with its pin for an independent answer,
-anonymizes the answers, then records one attributed vote per seat:
+A topic-scoped roster of 2-4 **reasoning variants of the model you chose**
+(`models.model`). The default seats are `panel-lead` at `max`, `panel-peer` at
+`high`, `panel-skeptic` at `medium` and `panel-edge` at `low`; each seat
+carries the model's profile, health and win/loss record. The orchestrator asks
+every seat the **same question independently**, then either scores the answers
+blind or records attributed ballots:
 
 ```
 council({ topic: "auth-plan" })
+council({ topic: "auth-plan", answers: [{role: "panel-lead", text: "…"},
+                                        {role: "panel-peer", text: "…"},
+                                        {role: "panel-skeptic", text: "…"}] })
 council({ topic: "auth-plan", votes: ["panel-lead>panel-peer=win",
                                       "panel-peer>panel-lead=loss"] })
-council({ topic: "auth-plan", roles: ["panel-skeptic", "panel-edge"] })
 ```
 
-Passing `answers: [{role, text}]` runs a **blind judge pass** instead: each
-seat scores the other seats' answers under neutral labels in one score-only
-request (its own answer is omitted, so it cannot self-vote), and the resulting
-ballots are recorded automatically. It costs one request per seat, runs at most
-two at a time, and reports a failed judge or a near-tie as a warning rather
-than inventing a vote. Blind ballots are exempt from collusion detection
-(independent scores cannot be a pact) but still count for win/loss survival.
-
-The tool refuses a seat's vote on its own answer and any voter that is not a
-seat. A seat that loses twice in a row is retired for that topic; two seats
-that award each other a win in two rounds are a collusion bloc, and the lower
-scorer is retired the same way. Either retirement seats a different model on a
-different upstream; retired pins are never re-seated. History is keyed by
-`role|pin` and survives rebuilds (`.opencode/harness/council/<topic>.json`).
-`roles` re-resolves only the seats a phase needs (plan/execute/test); the
-other seats keep their pins and stay in the roster, so the same topic can
-change its active panel between phases. Release date is a last tiebreak,
-not a capability claim; profiles come from the synced model cache, and
-`models_route` prints strengths + release date beside every pin.
+Passing `answers: [{role, text}]` runs the **blind cross-check**: each seat
+scores the other seats' anonymized answers in one score-only request (its own
+answer is omitted, so it cannot self-vote), and the ballots are recorded
+automatically. It costs one request per seat, runs at most two at a time, and
+reports a failed judge or a near-tie as a warning rather than inventing a vote.
 
 Every round records a **verdict** — the seat the most ballots named, with
-ballot and voter counts — so the next phase can act on it; a round with fewer
-than two voters is reported as one voice. Votes also accumulate into a
-cross-topic per-pin record (`~/.harness/model-standing.json`), which
-`models_route` prints as `council Wn/Ln` and routing uses: a pin with a clear
-losing record drops behind a neutral peer of its tier, while a proven winner
-only breaks a fit tie.
+ballot and voter counts — so the next stage acts on it; a round with fewer than
+two voters is reported as one voice, not a debate. There is no retirement rule
+on a variant roster: every seat is the owner's model, and a failed variant is
+reported rather than swapped for a different model. History is keyed by
+`role|pin` and survives rebuilds (`.opencode/harness/council/<topic>.json`).
+Votes still accumulate into a cross-topic per-pin record
+(`~/.harness/model-standing.json`), which `models_route` prints as
+`council Wn/Ln` for auto-mode routing.
 
 ## Secret Broker (`secret_exec`)
 
@@ -145,7 +142,7 @@ denied. Disable with `"secrets": {"exec_enabled": false}` in
 | target | what harness contributes |
 | --- | --- |
 | `home.footer.status` | `harness · 12% ctx · $0.03 · 5.9m tok`, click toggles the sidebar (pressure first, lifetime total last). The chip carries `flexGrow=1 flexShrink=1 minWidth=0` on purpose: opencode renders its own **version** text right after this slot with `flexShrink 0`, so a non-shrinking chip would push it off-screen — the chip truncates instead, the version stays |
-| `sidebar.content` | the stats rows: Window / Tokens / Models / Todo / Workers / Waits / Files / Skills / Agents / Memory, each click-to-expand (several at once). Todo/Workers/Waits/Memory hide when empty (Waits appears/auto-expands while waits pend, hides when none); any list past five rows ends with `… +N more` so counts always match their list |
+| `sidebar.content` | the stats rows: Window / Tokens / Models / Pipeline / Todo / Workers / Waits / Files / Skills / Agents / Memory, each click-to-expand (several at once). A row with no data stays visible but muted (label and value quiet, detail shows the empty hint), so a cold store never reads as a missing section; Waits still auto-expands while waits pend. The Pipeline row reads `harness pipeline --json` once per config state (cached by the config files' mtimes) and lists each stage, its workers, any SKIPPED stage, the planning triggers and the spawn budget — the same document the orchestrator gets from the `pipeline` tool. Any list past five rows ends with `… +N more` so counts always match their list |
 | `sidebar.footer` | `harness · click a row` / `harness · N expanded` |
 | `app` | the `app` slot hosts the `ctx.keymap.layer` call (see below) |
 

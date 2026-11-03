@@ -5,6 +5,42 @@
       "opencode/glm-5.3-flash-free",
       "openrouter/z-ai/glm-5.3-flash-free:free",
       "kilo/z-ai/glm-5.3-flash-free:free"
+    ],
+    "nvidia-nemotron-3-ultra-550b-a55b": [
+      "opencode/nemotron-3-ultra-free",
+      "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+      "kilo/nvidia/nemotron-3-ultra-550b-a55b",
+      "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+      "openrouter/nvidia/nemotron-3-ultra-550b-a55b",
+      "ollama-cloud/nemotron-3-ultra"
+    ],
+    "reflection-beam-1.0-501b-a23b": [
+      "opencode/beam-free",
+      "kilo/reflection/beam-free",
+      "kilo/reflection/beam-1.0-501b-a23b",
+      "ollama-cloud/beam",
+      "openrouter/reflection/beam-1.0-501b-a23b",
+      "cloudflare-ai-gateway/reflection-ai/beam-1.0-501b-a23b"
+    ],
+    "thinkingmachines-inkling": [
+      "openrouter/thinkingmachines/inkling:free",
+      "openrouter/thinkingmachines/inkling",
+      "kilo/thinkingmachines/inkling"
+    ],
+    "thinkingmachines-inkling-small": [
+      "openrouter/thinkingmachines/inkling-small:free",
+      "openrouter/thinkingmachines/inkling-small",
+      "kilo/thinkingmachines/inkling-small"
+    ],
+    "nvidia-nemotron-3.5-super-vl": [
+      "opencode/nemotron-3.5-super-vl-free",
+      "kilo/nvidia/nemotron-3.5-super-vl:free",
+      "openrouter/nvidia/nemotron-3.5-super-vl:free"
+    ],
+    "nvidia-nemotron-3.5-lightning": [
+      "opencode/nemotron-3.5-lightning-free",
+      "kilo/nvidia/nemotron-3.5-lightning:free",
+      "openrouter/nvidia/nemotron-3.5-lightning:free"
     ]
   }
 }

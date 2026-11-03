@@ -40,13 +40,13 @@ def test_agent_prompts_carry_the_resource_discipline():
     assert "WORKFLOW DISCIPLINE" in orch
     assert "never load a whole large file" in orch
     assert "screenshots or images" in orch
-    assert ".opencode/harness/tmp/" in orch
+    assert ".opencode/temp/" in orch
     assert "at most 2 per wave" in orch
     review = data["agent"]["code-reviewer"]["prompt"]
     assert "static review only" in review
     assert "browser" in review
     testy = data["agent"]["test-engineer"]["prompt"]
-    assert ".opencode/harness/tmp/" in testy
+    assert ".opencode/temp/" in testy
     assert "never install" in testy
     assert "ONE browser/server session" in testy
     assert "TOKEN DISCIPLINE" in orch
@@ -61,9 +61,11 @@ def test_agent_prompts_carry_the_resource_discipline():
 def test_orchestrator_plans_waves_and_sizes_verification():
     data = json.loads((ROOT / "harness" / "harness-opencode.json").read_text())
     orch = data["agent"]["orchestrator"]["prompt"]
-    assert "WAVES — plan the whole sequence before the first spawn" in orch
-    assert "Never spawn harness-explore AND harness-plan-consultant on the same question" in orch
-    assert "8 spawns and 4 waves per task" in orch
+    assert "STRUCTURED PIPELINE — the project's stage plan is data, not a prompt constant" in orch
+    assert "call the `pipeline` tool" in orch
+    assert "That plan is binding" in orch
+    assert "Never spawn harness-explore and harness-plan-consultant on the same question" in orch
+    assert "max_spawns" in orch and "SKIPPED" in orch
     assert "never spawn that kind again for the same check" in orch
     assert "load at most ONE skill" in orch
     assert "never a batch at session start" in orch

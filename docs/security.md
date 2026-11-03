@@ -47,7 +47,11 @@ plugin tool, whose last result can appear in the sidebar Memory detail.
 Scratch that escapes the project follows the same rule: a `> /tmp/...`
 redirect, `tee /tmp/...`, or running a script out of `/tmp` asks as *elevated*
 (not irreversible) because checkpoints only cover the project — and the reason
-tells the worker where the file belongs (`.opencode/harness/tmp/`, inside the
-work directory). Reads of `/tmp` are still plain reads.
+tells the worker where the file belongs (`.opencode/temp/`, inside the
+work directory). Reads of `/tmp` are still plain reads. The plugin also
+*redirects* rather than only asks: a `shell` command naming `/tmp` or
+`/var/tmp` is rewritten to the project's `.opencode/temp/` before it runs, so
+the ask above is the backstop for the paths a rewrite cannot see (`/tmpfile`
+names, or a host without plugin hooks).
 
 MCP stays ask-by-default with `audit`.

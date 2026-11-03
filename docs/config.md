@@ -1,7 +1,7 @@
 # Config (self-managed)
 Layers: defaults < `~/.harness/harness.jsonc` < `.opencode/harness.jsonc`
 < env (`HARNESS_MODEL`, a full `provider/model` id). JSONC. Agent-mutable:
-model_profile|budgets|categories|skills|memory|mcp|compress.
+model_profile|budgets|categories|skills|memory|mcp|compress|models|pipeline.
 Denied: secrets|token|trusted_project_dirs|mcp_env_allowlist|security (+ any
 api_key path — models live in opencode, never here; there is no `router`).
 
@@ -20,6 +20,7 @@ those are marked **accepted, not enforced**. The full surface:
 | `skills.write_approval` / `disabled` / `external_dirs` / `create_dir` | skill store behavior |
 | `memory.enabled` / `cap_lines` / `max_facts` / `retention_days` | what is remembered and for how long |
 | `mcp.servers` | **accepted, not enforced** — MCP servers come from opencode's own config, so no `mcp.*` block is needed (see `docs/mcp.md`) |
+| `pipeline` | the per-project stage plan read by the orchestrator at task start: stages, workers, planning triggers, council policy, spawn budget (see below) |
 | `security.shell_allowlist` | **accepted, not enforced** — the generated permission map comes from `risk.bash_permission_map()` (`harness/risk.py:346`), which never sees the allowlist |
 
 `categories` is a **list** (the legacy `{"quick": {"reasoning": …}}` dict still loads, its keys are
@@ -39,6 +40,59 @@ behind that flag; on 2.0.x the tool ships ungated and the variable is inert.
 Workers are told to prefer it over grep-spaghetti when writing code in an
 unfamiliar codebase, and `harness doctor` reports the effective state as
 `lsp: enabled / overridden / disabled / unset`.
+
+## Pipeline stages (`pipeline`)
+
+The orchestrator reads the effective plan for the **current project** at the start
+of every task: the plugin's `pipeline` tool, or `harness pipeline --json` from a
+shell. The five stages are semantic and always ordered — `triage`, `plan`,
+`build`, `verify`, `report` — but a project may disable one, choose its workers,
+narrow the planning triggers, set the council policy and cap the spawn budget.
+The agent prompt carries only the defaults, so a project's
+`.opencode/harness.jsonc` takes effect on the next task with no agent reinstall
+and no session restart. The plan is the same for every session in that project.
+
+Defaults: `triage` is the orchestrator's own call; `plan` runs
+`plan-consultant` + `plan-reviewer` only when triage says planning is needed,
+with `council: auto`; `build` runs `general`; `verify` runs `test-engineer`
+with `code-reviewer` optional for a named risk; `report` is the orchestrator's
+final write-up.
+
+```jsonc
+{
+  "pipeline": {
+    "stages": {
+      "plan":   {"enabled": false},              // no planning stage here
+      "build":  {"workers": ["general"], "note": "keep the diff under 100 lines"},
+      "verify": {"workers": ["test-engineer"], "optional": []}  // no reviewer
+    },
+    "plan_when": ["multi_file", "security"],
+    "max_spawns": 4
+  }
+}
+```
+
+| key | default | meaning |
+| --- | --- | --- |
+| `stages.<id>.enabled` | `true` | run the stage. `plan` also accepts `"auto"` (default: triage decides) and `false` |
+| `stages.<id>.workers` | stage-specific | roles to spawn. `triage`/`report` must be empty; `plan`, `build` and `verify` need at least one |
+| `stages.<id>.optional` | `["code-reviewer"]` on verify | additional workers used at most once, only for a named concrete risk |
+| `stages.plan.council` | `"auto"` | `true` always uses the variant council, `"auto"` only for a real design fork, `false` never |
+| `stages.<id>.note` | `""` | ≤500 chars, binding instruction shown by the `pipeline` tool |
+| `plan_when` | all five triggers | triage triggers: `multi_file`, `ambiguous`, `interface`, `security`, `hard_to_undo`; an empty list never plans automatically |
+| `max_spawns` | `8` | the task's spawn cap, 1-50 |
+
+An unknown stage id, field, trigger or value is refused by `harness config set`
+and reported by `harness pipeline` rather than silently ignored. A partial
+project override inherits every key it does not name, so `{"plan": {"enabled":
+false}}` disables planning without restating the other stages.
+
+```bash
+harness pipeline                         # the effective plan + its source
+harness pipeline --json                  # same document the agent tool reads
+harness config set pipeline.stages.plan.enabled false --scope project
+harness config set pipeline.max_spawns 4 --scope project
+```
 
 ## Shell permissions are generated, not shipped
 
@@ -88,19 +142,44 @@ about an unfamiliar command is ask the human.
 
 ## Model routing (`models`)
 
-`models.routes` picks a tier and variant per worker role; `harness models`
-resolves it against what this install can actually reach.
+You choose the model; harness chooses only the reasoning depth. Set
+`models.model` once and every worker role runs that same `provider/model`, with
+its own `variant` (`#low`, `#medium`, `#high`, `#max`). A role may still
+override the model with `models.routes.<role>.model`; an explicit pin is never
+dropped by a tier rule and is never silently replaced by a different model.
+Leave `models.model` empty for the legacy tier router.
+
+```jsonc
+{"models": {
+  "model": "anthropic/claude-sonnet-4-5",
+  "routes": {
+    "explore":         {"variant": "low"},
+    "general":         {"variant": "medium"},
+    "test-engineer":   {"variant": "medium"},
+    "plan-consultant": {"variant": "high"},
+    "panel-lead":      {"variant": "max"}
+  }
+}}
+```
 
 | key | default | meaning |
 | --- | --- | --- |
-| `prefer_free` | `true` | cheap work takes a free model first |
-| `pin_agents` | `true` | subagent files get `model:` at install time |
-| `fallback_to_verified` | `true` | a role whose tier has only failed probes is downgraded to a verified model, with a note saying so |
+| `model` | `""` | the one `provider/model` you chose; every role runs it at its variant. Empty = legacy tier router |
+| `prefer_free` | `true` | auto mode: cheap work takes a free model first |
+| `pin_agents` | `false` | opt-in: subagent files get `model:` at install time (normally the orchestrator passes the pin per dispatch) |
+| `fallback_to_verified` | `true` | auto mode: a role whose tier has only failed probes is downgraded to a verified model, with a note saying so |
 | `health_ttl_s` | `1800` | how long a probe verdict is trusted |
 | `check_timeout_s` | `90` | per-probe timeout |
-| `check_candidates` | `3` | probes per round, at most one candidate per tier |
+| `check_candidates` | `3` | auto mode: probes per round, at most one candidate per tier |
 | `judge_timeout_s` | `120` | per-seat timeout for a council blind judge pass |
-| `routes` | tier + variant per role | the routing table |
+| `council.size` | `3` | council seats, 2-4; each seat is a different reasoning variant of `model` |
+| `routes` | variant per role | the reasoning level + optional model override per role |
+
+`harness config set models.model anthropic/claude-sonnet-4-5 --scope user`
+persists the choice. `harness models route` then returns the same model at each
+role's variant, and `models_route` in the plugin passes it as the subagent
+`model` field. A pin whose probe failed is still returned with
+`health: "failed"` — the owner's choice is reported, never quietly replaced.
 
 Commands (nothing spends a request unless it says so):
 
@@ -113,8 +192,34 @@ Commands (nothing spends a request unless it says so):
   exits 1 when a role has no working model.
 - `harness models check [--roles R...] [--dry-run]` — probe and record only.
 
-Health lives in `$HARNESS_HOME/models-health.json`. A provider-wide failure
-(quota, auth, no route) is recorded once per provider, so the next check skips
-its siblings instead of repeating the same 401. `harness/data/model-tiers.json`
-carries the curated patterns (tier, strengths, `free`) that work offline; cost
-fills the gap for models no pattern knows.
+Health lives in `$HARNESS_HOME/models-health.json`. In auto mode, only failures
+that describe the ACCOUNT behind a gateway retire its siblings: `provider.auth`
+/ `provider.unauthorized` retire every model it serves, while a quota failure is
+recorded with a `scope` — a paid model out of credits (kilo's own message:
+"add credits, or switch to a free model") leaves that gateway's free models in
+play, and vice versa. A single-model failure (`provider.no-route`,
+`provider.invalid-request`, an HTTP 400) retires nothing but the pin it came
+from. A failed probe also knocks out the model's weight family for the rest of
+the round, so the next candidate is different weights on a different gateway
+instead of a twin that would fail identically, and `route`'s fallback is picked
+from another provider for the same reason. None of that substitution applies to
+a manual pin: the owner chose it, so a failure is reported as `NOT WORKING`
+with the provider's reason.
+
+`harness/data/model-tiers.json` carries the curated *shape* patterns (tier,
+strengths, `free`) that work offline; cost fills the gap for models no pattern
+knows. `harness/data/model-benchmarks.json` layers curated capability evidence
+over them: an `as_of` date, a per-family `score` (0-100, from the benchmark
+sites named in each entry's `source`) and a `tier` where the sites contradict
+the pattern. Inside a tier the order is free first (when `prefer_free`), then
+role fit, then the score, then a gateway the last day's usage ledger shows as
+proven (an equal model on a gateway nobody called is not the safer pick —
+models.dev dates differ per gateway), then the newest release — cost and context
+break what is left, so a June model no longer outranks an October one by name
+alone.
+Nothing fetches at route time: refresh by editing the file from its cited
+sources and bumping `as_of`; `harness models status` warns once the table is
+older than 90 days. Those tier/benchmark rules drive auto mode only. The
+`council` seats the same `models.model` at 2-4 reasoning variants and
+cross-checks the answers blindly; `harness models panel` remains the separate
+distinct-upstream decision bundle and probes the seats a rebuild would keep.

@@ -1,6 +1,6 @@
 [![ci](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml)
 [![release](https://github.com/CybeRxNinja/harness/actions/workflows/release.yml/badge.svg)](https://github.com/CybeRxNinja/harness/releases)
-[![tests](https://img.shields.io/badge/tests-402%20passing-brightgreen)](.github/workflows/ci.yml)
+[![tests](https://img.shields.io/badge/tests-443%20passing-brightgreen)](.github/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![release](https://img.shields.io/github/v/tag/CybeRxNinja/harness?filter=plugin-v*&label=plugin)](https://github.com/CybeRxNinja/harness/releases/latest)
 
@@ -10,15 +10,16 @@ Harness turns **stock opencode** into a harness-style agent: an orchestrator tha
 delegates, plans, and verifies — plus durable memory, evidence-gated lessons,
 risk-based permissions, a bundled skill library, and a native stats sidebar.
 One plugin directory, two entrypoints, **no fork, no relay, no custom binary,
-no API keys**: models always come from *your* opencode config, and every agent
-inherits your default model.
+no API keys**: models always come from *your* opencode config. Pick one model
+(`models.model`) and harness runs every role on it at the right reasoning
+depth, or leave it empty for the legacy tier router.
 
 ```
 you ──> stock opencode ──> harness plugin (server.ts + tui.tsx)
-                                ├─ native tools: skills_list / skill_view / memory_recall + todowrite / todoread / wait
+                                ├─ native tools: skills_list / skill_view / memory_recall / models_status / models_route / pipeline / panel_route / council / risk_check / secret_exec / todowrite / todoread / wait
                                 ├─ compaction hook → durable memory and open todos survive summarization
                                 ├─ orchestrator agent + native task workers, todos, waits
-                                └─ sidebar panel: Window · Tokens · Models · Todo · Workers · Waits · Skills · Agents · Memory
+                                └─ sidebar panel: Window · Tokens · Models · Pipeline · Todo · Workers · Waits · Skills · Agents · Memory
 ```
 
 Potato-PC safe: stdlib-only Python core, SQLite state, <150 MB idle, at most
@@ -40,7 +41,8 @@ and re-runnable locally (the former live smoke is removed):
 | worker rows reach a terminal state | `tests/test_rlm.py`: `is_terminal` / `worker_timeout` readers behind `harness doctor` (live routing is opencode's native `task` tool) |
 | entrypoints never break a boot | `tests/test_plugin.py` transpiles both files with `Bun.Transpiler`; bad `setup()` returns are pinned by tests |
 | the model's plan lands in the harness todo space | verified on a real server: `opencode run "…call todowrite…"` → rows landed in `<project>/.opencode/harness/sessions.db` under the run's session id, painted by the panel off a real pty capture |
-| 402 tests, no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` |
+| 443 tests pass (8 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` |
+| the bun-gated half runs too | with `bun` on PATH the suite runs the plugin's real activation/feature matrix (57 in `tests/test_plugin.py`) instead of skipping it; without bun those 8 skip, nothing fails |
 
 Latest release: **[`plugin-v0.17`](https://github.com/CybeRxNinja/harness/releases/tag/plugin-v0.17)**
 — `--from-release` assets are byte-identical to the checkout, a path last verified
@@ -56,7 +58,9 @@ opencode v2:
   (`ctx.skill.transform`): build ladder (incl. **ponytail**, MIT), review,
   audit, spec-driven development, security, and more.
 - **Native tools** — `skills_list`, `skill_view`, `memory_recall`,
-  `todowrite`/`todoread`, `wait` registered through `ctx.tool.transform` (no
+  `models_status`, `models_route`, `pipeline`, `panel_route`, `council`, `risk_check`,
+  `secret_exec`, `todowrite`/`todoread`, `wait` registered through
+  `ctx.tool.transform` (no
   MCP hop): `todowrite`/`todoread` are the plan tools opencode 2.x dropped,
   backed by the harness todo space (`<project>/.opencode/harness/sessions.db`
   → `todos`) — the same list the sidebar reads and the compaction brief
@@ -72,8 +76,18 @@ opencode v2:
   plus the specialized subagents (`harness-explore`, `harness-librarian`,
   `harness-plan-consultant`, `harness-plan-reviewer`, `harness-code-reviewer`,
   `harness-test-engineer`, `harness-security-auditor`) as native Markdown files:
-  no `opencode.json` merge, no model pins; the orchestrator routes by role
-  instead of falling back to the built-in `general`.
+  no `opencode.json` merge and no model pins by default; the orchestrator passes
+  the routed model+variant per dispatch and uses the built-in `general` as the
+  writer/debugger.
+- **Structured routing** — `models_route` resolves the same chosen model at each
+  role's reasoning variant (`low`/`medium`/`high`/`max`); `council` seats up to
+  four of those variants, asks them the same question independently, and
+  cross-checks the anonymized answers to a recorded verdict.
+- **Per-project pipeline** — `pipeline` reads the effective
+  triage/plan/build/verify/report plan from the nearest
+  `.opencode/harness.jsonc` (stages, workers, planning triggers, council
+  policy, spawn budget). The orchestrator follows it at task start, so a project
+  can change its own process without reinstalling agents.
 - **Risk-gated shell policy** — opencode permissions generated from
   `harness/risk.py`, so the model's advice and the host's enforcement are the
   same object: reads/fetches/tests run free, destructive commands ask with a

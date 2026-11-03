@@ -106,9 +106,9 @@ SENSITIVE_PATH_RULES: tuple[tuple[str, str], ...] = (
 # (elevated + ask, NOT irreversible). The interpreter form is anchored to a
 # command segment start so `grep python3 /tmp` (a read) never matches.
 SCRATCH_RULES: tuple[tuple[str, str], ...] = (
-    (r">\s*/tmp/", "writes scratch outside the project; checkpoints cannot undo it — keep it in .opencode/harness/tmp/"),
-    (r"\btee\s+(-a\s+)?/tmp/", "writes scratch outside the project; checkpoints cannot undo it — keep it in .opencode/harness/tmp/"),
-    (r"(^|[;&|]+\s*)(python3?|node|bun|deno|sh|bash)\s+[^;&|]*/tmp/", "runs a scratch file outside the project — keep it in .opencode/harness/tmp/"),
+    (r">\s*/tmp/", "writes scratch outside the project; checkpoints cannot undo it — keep it in .opencode/temp/"),
+    (r"\btee\s+(-a\s+)?/tmp/", "writes scratch outside the project; checkpoints cannot undo it — keep it in .opencode/temp/"),
+    (r"(^|[;&|]+\s*)(python3?|node|bun|deno|sh|bash)\s+[^;&|]*/tmp/", "runs a scratch file outside the project — keep it in .opencode/temp/"),
 )
 
 # Action keywords that never need approval: they observe, they do not change.

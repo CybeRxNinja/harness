@@ -94,7 +94,7 @@ def test_scratch_outside_the_project_asks_without_pretending_to_be_irreversible(
         assert v["ask"] is True, (action, v)
         assert v["risk"] == R.ELEVATED, (action, v)
         assert v["irreversible"] is False, (action, v)
-        assert "harness/tmp" in v["reason"], v
+        assert ".opencode/temp" in v["reason"], v
     # a read that merely mentions /tmp — or greps for the word python3 — must
     # never ask: reads are the things that must stay free
     assert R.assess("cat /tmp/data.txt", "shell")["ask"] is False

@@ -19,7 +19,7 @@ import subprocess
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRATCH = REPO_ROOT / ".opencode" / "harness" / "tmp"
+SCRATCH = REPO_ROOT / ".opencode" / "temp"
 
 
 def _tui_text():

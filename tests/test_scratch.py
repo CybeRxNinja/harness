@@ -4,7 +4,7 @@ Two regressions are pinned here, both of them real:
   * the FEATURES fixture used node's tmpdir() -> 54 unmanaged
     `harness-plugin-*` dirs accumulated in /tmp;
   * pytest's tmp_path defaulted to /tmp/pytest-of-<user>.
-Everything now lands in <project>/.opencode/harness/tmp/, reaped by
+Everything now lands in <project>/.opencode/temp/, reaped by
 tests/conftest.py.
 """
 import conftest
@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SCRATCH = REPO_ROOT / ".opencode" / "harness" / "tmp"
+SCRATCH = REPO_ROOT / ".opencode" / "temp"
 
 
 def test_pytest_temp_is_confined_to_the_project(tmp_path):

@@ -333,7 +333,7 @@ def test_next_step_ladder_derived_ordered_and_hidden():
 # are pure, so they are sliced out of the live tui.tsx and run under plain node
 # against a scratch MEMORY.md fixture and a fake mtime; the wiring pins read the
 # live file.
-SCRATCH = REPO_ROOT / ".opencode" / "harness" / "tmp"
+SCRATCH = REPO_ROOT / ".opencode" / "temp"
 
 
 def _slice(tui, start, end):

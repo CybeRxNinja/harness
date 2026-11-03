@@ -48,6 +48,13 @@
       "path": "skills",
       "license": "MIT",
       "note": "The `npx skills` tooling and its find-skills helper."
+    },
+    {
+      "alias": "reverse-api-engineer",
+      "repo": "kalil0321/reverse-api-engineer",
+      "path": "skills",
+      "license": "MIT",
+      "note": "Reverse-engineer a website's private HTTP API into a typed client (Python/TS/Go/...) via the reverse-api-engineer CLI. Requires the rae CLI and Node.js 20.19+ for agent mode; lawful use only."
     }
   ]
 }

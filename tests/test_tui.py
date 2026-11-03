@@ -53,7 +53,7 @@ def _tui_text():
 
     HARNESS_TUI_PATH overrides the path so the cold-scan tests can run
     unmodified against a pristine copy (e.g. `git show HEAD:` output staged
-    in .opencode/harness/tmp/) for failing-first proof; the product tree is
+    in .opencode/temp/) for failing-first proof; the product tree is
     never touched.
     """
     import os
@@ -359,7 +359,7 @@ def test_tui_bold_section_titles():
     title/value distinction.
     """
     tui = _tui_text()
-    assert "<text fg={th.base} bold" in tui, "Row titles are bold in the text colour"
+    assert "<text fg={quiet ? th.muted : th.base} bold" in tui, "Row titles are bold in the text colour (muted when the row is quiet)"
     assert "th.base} bold" in tui, "the brand carries it too"
 
 

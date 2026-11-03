@@ -21,6 +21,24 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+def cmd_pipeline(args) -> int:
+    """Print the effective per-project stage plan (defaults + project layer)."""
+    from .config import load_config
+    from .pipeline import effective
+    root = _root(args)
+    cfg, info = load_config(root)
+    try:
+        doc = effective(cfg, info, root)
+    except ValueError as e:
+        print(f"pipeline: {e}")
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(doc, indent=2))
+    else:
+        print(doc["summary"])
+    return 0
+
+
 def cmd_config(args) -> int:
     from .config import load_config, redact, get, set_value
     root = _root(args)
@@ -28,7 +46,14 @@ def cmd_config(args) -> int:
     if args.config_action == "get":
         print(json.dumps(get(redact(cfg), args.path), indent=2))
     elif args.config_action == "set":
-        print(set_value(root, args.path, json.loads(args.value), args.scope))
+        # Numbers/objects stay JSON; a bare string (a model id, a name) is
+        # accepted as itself so `config set models.model provider/model` works
+        # without asking the owner to wrap it in escaped quotes.
+        try:
+            value = json.loads(args.value)
+        except ValueError:
+            value = args.value
+        print(set_value(root, args.path, value, args.scope))
     elif args.config_action == "show":
         print(json.dumps(redact(cfg), indent=2))
     return 0
@@ -398,7 +423,9 @@ def cmd_models(args) -> int:
         seats = [piece.strip() for chunk in raw for piece in chunk.split(",")
                  if piece.strip()]
         topic = str(getattr(args, "topic", "") or "")
-        size = int(getattr(args, "size", 0) or 0) or 3
+        # 0 means "use models.council.size, then 3"; the builder owns the
+        # 2-4 clamp so the CLI and the tool agree on the roster.
+        size = int(getattr(args, "size", 0) or 0)
         votes = [str(v) for v in (getattr(args, "vote", []) or []) if str(v).strip()]
         answers_path = str(getattr(args, "answers", "") or "").strip()
         if answers_path:
@@ -424,7 +451,7 @@ def cmd_models(args) -> int:
             print(json.dumps(doc, indent=2))
             return 0
         print(f"council {doc['topic']} round {doc['round']}: {len(doc['seats'])} "
-              f"seat(s) -> {path}")
+              f"variant seat(s) of {doc.get('model') or '(no model)'} -> {path}")
         verdict = doc.get("verdict") or {}
         if verdict.get("role"):
             print(f"  round {verdict['round']} verdict: {verdict['role']} "
@@ -434,27 +461,19 @@ def cmd_models(args) -> int:
             strengths = "+".join(s.get("strengths") or []) or "-"
             free = ", free" if s.get("free") else ""
             released = f", released {s['released']}" if s.get("released") else ""
-            note = f"  ({s['note']})" if s.get("note") else ""
+            state = s['health']
+            if s['health'] == "failed" and s.get("reason"):
+                state = f"NOT WORKING: {s['reason']}"
             print(f"  {s['role']:14s} {s['pin']:48s} {s['tier']}{free}  "
                   f"{int(s.get('context') or 0) // 1000}k ctx  "
-                  f"W{s['wins']}/L{s['losses']} streak {s['streak']:+d}  "
-                  f"{strengths}{released}  {s['health']}{note}")
-        for c in doc.get("collusion") or []:
-            pair = " + ".join(str(p) for p in (c.get("pair") or []))
-            retired = f" -> retired {c['retired']}" if c.get("retired") else ""
-            print(f"  collusion: {pair} voted for each other in "
-                  f"{len(c.get('rounds') or [])} round(s){retired}")
-        for r in doc.get("retired") or []:
-            print(f"  retired {r['role']}: {r['pin']} ({r['reason']})")
-        for s in doc.get("model_replaced") or []:
-            print(f"  swapped {s['role']}: {s['old'] or '(none)'} -> "
-                  f"{s['new'] or '(empty)'} ({s['reason']})")
+                  f"W{s['wins']}/L{s['losses']}  "
+                  f"{strengths}{released}  {state}")
         for w in doc.get("warnings") or []:
             print(f"  warning: {w}")
-        print("  ask each seat for an independent answer, then vote once per seat "
-              "(role=win|loss|tie) — or pass --answers to have every seat score "
-              "the anonymized answers and record the ballots itself; two straight "
-              "losses retire the seat.")
+        print("  ask every seat the same question independently, then pass the "
+              "answers back with --answers so each seat scores the others "
+              "anonymously — or vote once per seat (voter>target=win|loss|tie). "
+              "The recorded verdict is the decision.")
         return 0
     if action == "panel":
         # accept both `--roles r1,r2` (spec) and the parser's listed form
@@ -646,6 +665,18 @@ def panel_bundle(root: str | Path, cfg: dict, topic: str = "", size: int = 3,
             and not os.environ.get("HARNESS_MOCK"):
         M.sync()
     M.check_roles(cfg, seats, roots)
+    # Verify the seats the bundle is about to KEEP, not just the route
+    # candidates check_roles() walks: an unprobed prior pin stayed "unverified"
+    # forever, so a paid seat the account cannot reach survived every rebuild
+    # while the free candidates around it were probed and reseated.
+    if not os.environ.get("HARNESS_MOCK"):
+        ttl = int((cfg.get("models") or {}).get("health_ttl_s") or 1800)
+        limit = max(1, int((cfg.get("models") or {}).get("check_candidates") or 3))
+        pending = [str(r.get("pin") or "")
+                   for r in (prior.get("panel") or []) if isinstance(r, dict)]
+        pending = [p for p in pending if p and M.health_state(p, ttl)[0] != "ok"]
+        if pending:
+            M.check(pending[:limit], cfg, roots)
     roster = M.panel_pool(cfg, size=size, roles=seats,
                           prior={"panel": prior.get("panel") or []})
     bundle = {
@@ -1051,10 +1082,10 @@ def cmd_tui(args) -> int:
     os.environ.setdefault("OPENCODE_EXPERIMENTAL_LSP_TOOL", "true")
     # Scratch confinement: TMPDIR/TMP/TEMP point at the project so the whole
     # opencode tree (bun JIT caches, LSP servers, agent-run tools) writes its
-    # temp under <root>/.opencode/harness/tmp/, where it is managed, instead
-    # of piling up in the system temp. The plugin sets the same env at setup
+    # temp under <root>/.opencode/temp/, where it is managed, instead of
+    # piling up in the system temp. The plugin sets the same env at setup
     # time; doing it here too covers everything spawned before plugin load.
-    scratch = Path(args.root).resolve() / ".opencode" / "harness" / "tmp"
+    scratch = Path(args.root).resolve() / ".opencode" / "temp"
     try:
         scratch.mkdir(parents=True, exist_ok=True)
         os.environ["TMPDIR"] = str(scratch)
@@ -1113,6 +1144,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("value", nargs="?", default="null")
     g.add_argument("--scope", default="user", choices=["user", "project"])
     g.set_defaults(fn=cmd_config)
+    pp = sub.add_parser("pipeline", help="effective per-project stage plan")
+    pp.add_argument("--json", action="store_true")
+    pp.set_defaults(fn=cmd_pipeline)
     mc = sub.add_parser("mcp", help="MCP servers: list/add/remove (opencode owns the config)")
     mc.add_argument("mcp_action", nargs="?", default="list",
                     choices=["list", "add", "remove"])
@@ -1246,8 +1280,8 @@ def main(argv=None) -> int:
               f"from your opencode config (`harness doctor` to verify).", file=sys.stderr)
         return 2
     if argv and not argv[0].startswith("-") and argv[0] not in (
-            "doctor", "config", "skills", "memory", "setup", "tui", "plugin",
-            "risk", "models", "usage", "secret", "mcp"):
+            "doctor", "config", "pipeline", "skills", "memory", "setup",
+            "tui", "plugin", "risk", "models", "usage", "secret", "mcp"):
         print(f"harness: unknown command {argv[0]!r} (retired headless commands: "
               f"chat, plan, checkpoint — live sessions run in opencode)",
               file=sys.stderr)

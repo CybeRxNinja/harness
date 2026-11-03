@@ -77,9 +77,18 @@ def test_config_get_set_show(env, capsys):
     cli(env, "config", "get", "budgets.max_turns")
     assert json.loads(capsys.readouterr().out) == 3
 
+    # A bare string is a value, not invalid JSON: choosing the model should be
+    # one command, no escaped quotes.
+    assert cli(env, "config", "set", "models.model", "acme/reason-9",
+               "--scope", "project") == 0
+    capsys.readouterr()
+    assert cli(env, "config", "get", "models.model") == 0
+    assert json.loads(capsys.readouterr().out) == "acme/reason-9"
+
     assert cli(env, "config", "show") == 0
     shown = json.loads(capsys.readouterr().out)
     assert shown["budgets"]["max_turns"] == 3
+    assert shown["models"]["model"] == "acme/reason-9"
 
 
 def test_skills_list_view_and_approval_flow(env, capsys):
@@ -327,7 +336,7 @@ def test_setup_and_tui_setup_only(env, capsys):
 
 
 def test_tui_launch_confines_temp_to_the_project(env, monkeypatch):
-    """`harness tui` exports TMPDIR/TMP/TEMP = <root>/.opencode/harness/tmp
+    """`harness tui` exports TMPDIR/TMP/TEMP = <root>/.opencode/temp
     before exec, so the whole opencode tree (bun JIT caches, LSP servers,
     agent-run tools) writes scratch inside the project — enforced by env,
     not by asking agents. execvp must never actually run: stop it here.
@@ -353,7 +362,7 @@ def test_tui_launch_confines_temp_to_the_project(env, monkeypatch):
     with pytest.raises(SystemExit):
         cli(env, "tui")
 
-    scratch = env / ".opencode" / "harness" / "tmp"
+    scratch = env / ".opencode" / "temp"
     assert scratch.is_dir(), "the scratch dir must exist before exec"
     assert seen["tmpdir"] == str(scratch), seen
     assert seen["tmp"] == str(scratch) and seen["temp"] == str(scratch)

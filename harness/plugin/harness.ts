@@ -25,6 +25,9 @@
 //   3. output condensing  ctx.tool.hook("execute.after", fn)
 //   3b. worker rows        ctx.tool.hook("execute.before", fn) inserts the
 //      queued row, and the execute.after hook above marks it done/error
+//   3c. temp redirect      the same execute.before hook rewrites a /tmp or
+//      /var/tmp path in a `shell` command to <project>/.opencode/temp, so a
+//      command that hardcodes the system temp cannot escape TMPDIR
 //   4. compaction brief   ctx.session.hook("compaction", fn)
 //   5. auto-memory        ctx.session.hook("context", fn) — durable facts +
 //      progress notes from live turns (the Python loop path is not what live
@@ -727,12 +730,22 @@ export function routeLines(rows: Rec[]): string {
     const note = r.note ? ` (${r.note})` : ""
     return `- ${r.role}: ${r.pin} [${r.tier}, ${price}${strengths}${released}, ${state}${fb}${quotaNote}${record}]${note}`
   })
-  const bad = rows.filter((r: Rec) => r.health === "failed").map((r: Rec) => r.role)
+  const badRows = rows.filter((r: Rec) => r.health === "failed")
+  const bad = badRows.map((r: Rec) => r.role)
   const unchecked = rows
     .filter((r: Rec) => r.pin && (r.health === "unverified" || r.health === "stale"))
     .map((r: Rec) => r.role)
+  // Only say "manual" when the failed rows ARE manual pins: an auto-mode row
+  // with no candidate left has no owner model to blame, and telling the agent
+  // it was manual would hide that the tier router starved.
+  const manual = badRows.every((r: Rec) => r.source === "manual" || r.source === "role")
+  const badFix = badRows.some((r: Rec) => r.fallback_pin)
+    ? "use the named fallback or report the role blocked"
+    : manual
+      ? "report the role blocked — a manual model is never substituted"
+      : "report the role blocked"
   const tail = [
-    bad.length ? `Do not dispatch: ${bad.join(", ")} — use the named fallback or report the role blocked.` : "",
+    bad.length ? `Do not dispatch: ${bad.join(", ")} — ${badFix}.` : "",
     unchecked.length ? `Unchecked: ${unchecked.join(", ")} — call models_route with these roles and check=true before dispatching.` : "",
   ].filter(Boolean)
   return ["Pass each pin as the `model` field of its subagent call.", ...lines, ...tail].join("\n")
@@ -874,17 +887,18 @@ function panelLines(bundle: Rec, directory: string): string {
 }
 
 /**
- * Council roster → advice lines. Seats carry the model profile (strengths,
- * release date, context) and their win/loss record; retired seats and auto
- * replacements are spelled out so the orchestrator can see the survival rule
- * working instead of guessing why a pin changed.
+ * Council roster → advice lines. Every seat is the owner's chosen model at a
+ * different reasoning depth; the variant, profile and vote record are visible
+ * so the orchestrator argues from the cross-check instead of guessing.
  */
 export function councilLines(doc: Rec): string {
   const seats: Rec[] = Array.isArray(doc?.seats) ? doc.seats : []
   if (!seats.length) {
-    return "council has no seats — widen the model list or retire fewer upstreams"
+    return "council has no seats — set `models.model` to a provider/model, then call again"
   }
-  const head = `council ${String(doc?.topic ?? "default")} · round ${Number(doc?.round ?? 0)} · ${seats.length} seat(s)`
+  const model = String(doc?.model ?? String(seats[0]?.pin ?? "").split("#")[0])
+  const head = `council ${String(doc?.topic ?? "default")} · round ${Number(doc?.round ?? 0)} · ${seats.length} variant seat(s)` +
+    (model ? ` of ${model}` : "")
   const v = doc?.verdict ?? {}
   const verdict = v && v.role
     ? `round ${Number(v.round ?? 0)} verdict: ${String(v.role)} (${String(v.pin ?? "")}) ` +
@@ -894,6 +908,7 @@ export function councilLines(doc: Rec): string {
     const strengths = Array.isArray(s.strengths) && s.strengths.length
       ? s.strengths.join("+") : "-"
     const free = s.free ? ", free" : ""
+    const variant = s.variant ? `variant ${String(s.variant)}, ` : ""
     const released = s.released ? `, released ${String(s.released)}` : ""
     const ctx = Number(s.context ?? 0)
     const ctxText = ctx >= 1_000_000 ? `, ${(ctx / 1_000_000).toFixed(1)}M ctx`
@@ -902,31 +917,17 @@ export function councilLines(doc: Rec): string {
       s.health === "ok" ? "working" :
       s.health === "failed" ? `NOT WORKING: ${s.reason || "probe failed"}` :
       "unchecked"
-    const streak = Number(s.streak ?? 0)
     const note = s.note ? ` (${String(s.note)})` : ""
-    return `- ${String(s.role)}: ${String(s.pin)} [${String(s.tier ?? "?")}${free}, ${strengths}${released}${ctxText}, W${Number(s.wins ?? 0)}/L${Number(s.losses ?? 0)} streak ${streak >= 0 ? "+" : ""}${streak}, ${state}]${note}`
+    return `- ${String(s.role)}: ${String(s.pin)} [${variant}${String(s.tier ?? "?")}${free}, ${strengths}${released}${ctxText}, W${Number(s.wins ?? 0)}/L${Number(s.losses ?? 0)}, ${state}]${note}`
   })
-  const retired = (Array.isArray(doc?.retired) ? doc.retired : []).map((r: Rec) =>
-    `- retired ${String(r.role)}: ${String(r.pin)} (${String(r.reason || "council vote")})`)
-  const blocs = (Array.isArray(doc?.collusion) ? doc.collusion : []).map((c: Rec) => {
-    const pair = Array.isArray(c?.pair) ? c.pair.map(String).join(" + ") : "?"
-    const rounds = Array.isArray(c?.rounds) ? c.rounds.length : 0
-    const gone = c?.retired ? ` → retired ${String(c.retired)}` : ""
-    return `- collusion: ${pair} voted for each other in ${rounds} round(s)${gone}`
-  })
-  const swaps = (Array.isArray(doc?.model_replaced) ? doc.model_replaced : []).map((s: Rec) =>
-    `- swapped ${String(s.role)}: ${String(s.old || "(none)")} → ${String(s.new || "(empty)")} (${String(s.reason || "drift")})`)
   const warnings = (Array.isArray(doc?.warnings) ? doc.warnings : []).map((w: any) =>
     `- warning: ${String(w).slice(0, 160)}`)
   return [
     head,
     ...(verdict ? [verdict] : []),
     ...lines,
-    ...blocs,
-    ...retired,
-    ...swaps,
     ...warnings,
-    "Ask every seat for an independent answer, anonymize the answers, then have each seat vote once per round as `voter>target=win|loss|tie` — a seat never judges its own answer. In a hurry, pass every seat's text as `answers` and the seats score each other blind (one request per seat, own answer omitted). Two straight losses retire it; two rounds of seats voting for each other is a collusion bloc, and the lower scorer is retired — blind judge ballots are exempt because independent scores cannot be a pact. A retirement seats a different model on a different upstream automatically.",
+    "Ask every seat the same question independently, then pass the answers back as `answers` ([{role,text}]) so each seat scores the others anonymously (one request per seat, own answer omitted) — or vote once per seat as `voter>target=win|loss|tie`. A seat never judges its own answer. The recorded verdict is the decision; a round with fewer than two voters is one voice, not a council.",
   ].join("\n")
 }
 
@@ -2582,6 +2583,33 @@ async function workerFinished(projectDir: string, event: Rec): Promise<void> {
   }
 }
 
+// A shell command that hardcodes a system temp dir defeats TMPDIR: the model
+// typed `/tmp/opencode/scratchpad` and the OS wrote there. opencode's `shell`
+// tool executes the SAME input object the execute.before hook received, so
+// editing it in place rewrites where the command works (the exact mechanism
+// the execute.after condensing already relies on). The project's `.opencode/
+// temp/` is the one place scratch belongs — inside the work directory that
+// checkpoints and the test reaper cover; /tmp is nobody's.
+const SYSTEM_TEMP_RE = /(^|[^\w./-])(\/tmp|\/var\/tmp)(?=$|[^\w.-])/g
+const SHELL_TOOLS = new Set(["shell", "bash"])
+
+function redirectSystemTemp(event: Rec, tempRoot: string, log: (m: string) => void): void {
+  if (!tempRoot) return
+  if (!SHELL_TOOLS.has(String(event?.tool ?? ""))) return
+  const input = event?.input as Rec | undefined
+  if (!input || typeof input.command !== "string") return
+  const command: string = input.command
+  if (!command.includes("/tmp")) return
+  // `/tmpfile` is a name, not the temp dir — the regex boundaries keep it whole.
+  // ponytail: a project path with whitespace would split into two shell words,
+  // so such a project stays on TMPDIR confinement only (quote the token then).
+  if (/\s/.test(tempRoot)) return
+  const rewritten = command.replace(SYSTEM_TEMP_RE, (_m: string, pre: string) => pre + tempRoot)
+  if (rewritten === command) return
+  input.command = rewritten
+  log(`temp redirected: ${command.slice(0, 100)}`)
+}
+
 const HarnessPlugin = {
   // the loader requires a non-empty string id
   id: "harness",
@@ -2602,18 +2630,21 @@ const HarnessPlugin = {
 
     // 0. Temp confinement: everything this process tree creates as "temp" —
     //    bun/node JIT caches, LSP server scratch, browsers, and every tool the
-    //    agents run — lands under THIS PROJECT's .opencode/harness/tmp/, not
-    //    the system temp, where it used to pile up unmanaged (bun's *.so
-    //    drops, fixture dirs, screenshots). A prompt rule only ASKS agents for
-    //    this; env vars are what enforce it — children inherit TMPDIR at
-    //    spawn, and bun/node re-read it per call. Best-effort by design: a
-    //    read-only project dir degrades to the system temp, never a failed
-    //    activation.
+    //    agents run — lands under THIS PROJECT's .opencode/temp/, not the
+    //    system temp, where it used to pile up unmanaged (bun's *.so drops,
+    //    fixture dirs, screenshots). A prompt rule only ASKS agents for this;
+    //    env vars are what enforce it — children inherit TMPDIR at spawn, and
+    //    bun/node re-read it per call — and a command that hardcodes a system
+    //    temp path is rewritten before it runs by the execute.before hook
+    //    (section 7). Best-effort by design: a read-only project dir degrades
+    //    to the system temp, never a failed activation.
+    let tempRoot = ""
     try {
       const { mkdirSync } = await import("node:fs")
       const { join } = await import("node:path")
-      const scratch = join(directory, ".opencode", "harness", "tmp")
+      const scratch = join(directory, ".opencode", "temp")
       mkdirSync(scratch, { recursive: true })
+      tempRoot = scratch
       process.env.TMPDIR = scratch
       process.env.TMP = scratch
       process.env.TEMP = scratch
@@ -2809,11 +2840,13 @@ const HarnessPlugin = {
         add({
           name: "models_route",
           description:
-            "Which model#variant each worker role runs on: tier, free/paid, whether the last probe " +
-            "actually answered (working / NOT WORKING / unchecked) and a fallback. Call before every " +
-            "wave with the roles you are about to use — stale or unknown models are probed first with " +
-            "a real request — then pass the returned pin as the subagent `model` field. Never dispatch " +
-            "a role marked NOT WORKING; use its fallback or report the role blocked.",
+            "Which model#variant each worker role runs on: the owner-chosen `models.model` with each " +
+            "role's reasoning variant (or the legacy tier router when no model is set), free/paid, " +
+            "whether the last probe actually answered (working / NOT WORKING / unchecked) and a " +
+            "fallback. Call before every stage with the roles you are about to use — stale or " +
+            "unknown pins are probed first with a real request — then pass the returned pin as the " +
+            "subagent `model` field. Never substitute another model and never dispatch a role marked " +
+            "NOT WORKING; report it blocked instead.",
           input: {
             type: "object",
             properties: {
@@ -2854,6 +2887,36 @@ const HarnessPlugin = {
             }
             try {
               return { content: routeLines(JSON.parse(text)) }
+            } catch {
+              return { content: text.slice(0, 4000) }
+            }
+          },
+        })
+
+        add({
+          name: "pipeline",
+          description:
+            "Read THIS project's effective stage plan: ordered triage/plan/build/verify/report, the " +
+            "workers for each, planning triggers, council policy and spawn budget. Call once at task " +
+            "start; the returned plan is binding — a SKIPPED stage does not run and a stage `note` " +
+            "is an instruction. It reads the project's `.opencode/harness.jsonc` layer.",
+          input: { type: "object", properties: {}, additionalProperties: false },
+          options: direct,
+          execute: async () => {
+            const res = await run(["python3", "-m", "harness", "--root", directory,
+                                   "pipeline", "--json"])
+            const text = res.text.trim()
+            if (!text) {
+              return {
+                content:
+                  "pipeline unavailable: `python3 -m harness pipeline --json` returned nothing " +
+                  "(is harness installed for python3?) — use the default order triage → plan " +
+                  "(auto) → build → verify → report.",
+              }
+            }
+            try {
+              const doc = JSON.parse(text)
+              return { content: String(doc?.summary || text).slice(0, 4000) }
             } catch {
               return { content: text.slice(0, 4000) }
             }
@@ -2926,17 +2989,16 @@ const HarnessPlugin = {
         add({
           name: "council",
           description:
-            "The model council for a topic: distinct-upstream seats with model strengths, release " +
-            "date, context, health and a win/loss record. Call with just `topic` to seat the roster, " +
-            "spawn each seat as a subagent with its pin, collect independent answers, then call again " +
-            "with one attributed vote per seat (`voter>target=win|loss|tie`). Or pass `answers` " +
-            "([{role,text}]) for a blind judge pass: every seat scores the OTHER seats' anonymized " +
-            "answers and the ballots are recorded automatically, one request per seat. A seat that loses twice " +
-            "in a row is retired and the roster is rebuilt on a different upstream; two seats that " +
-            "award each other a win in two rounds are a collusion bloc, and the lower scorer is " +
-            "retired the same way. Retired pins are never re-seated for that role in this topic. " +
-            "Pass `roles` to re-resolve only the seats a phase needs (plan/execute/test); the " +
-            "other seats keep their pins and stay in the roster.",
+            "The model council for a topic: up to four reasoning variants of the owner-chosen " +
+            "`models.model` (lead=max, peer=high, skeptic=medium, edge=low by default), each with " +
+            "strengths, release date, context, health and a win/loss record. Call with just `topic` " +
+            "to seat the roster, spawn each seat as a subagent with its pin, collect independent " +
+            "answers, then either pass the answers as `answers` ([{role,text}]) for a blind " +
+            "cross-check — every seat scores the OTHER seats' anonymized text, one request per seat — " +
+            "or call again with one attributed vote per seat (`voter>target=win|loss|tie`). The " +
+            "recorded verdict is the decision. A fixed-model roster never retires or swaps a seat; " +
+            "a failed variant is reported, never replaced by a different model. `roles` orders the " +
+            "phase but the roster always contains every configured variant.",
           input: {
             type: "object",
             properties: {
@@ -2950,7 +3012,7 @@ const HarnessPlugin = {
               roles: {
                 type: "array",
                 items: { type: "string" },
-                description: "Re-resolve only these panel roles (plan: panel-lead,panel-peer; test: panel-skeptic,panel-edge); other seats keep their pins.",
+                description: "Phase roles to use (plan: panel-lead,panel-peer; test: panel-skeptic,panel-edge); the roster keeps every configured variant.",
               },
               answers: {
                 type: "array",
@@ -2974,10 +3036,10 @@ const HarnessPlugin = {
             if (!topic) return { content: "council needs a topic" }
             const args = councilArgs(directory, { ...input, topic })
             const feed = councilAnswers(input)
-            // cold build -> up to 3 real probes + two verification rounds;
-            // a judge pass adds one score-only request per seat on top, at most
-            // two in flight, so it gets a larger ceiling than a roster-only call
-            const res = await runBudget(args, feed ? 420000 : 300000, feed || undefined)
+            // cold build -> up to 4 real variant probes (one per seat, 90s
+            // each worst case); a judge pass adds one score-only request per
+            // seat on top, at most two in flight, so it gets a larger ceiling
+            const res = await runBudget(args, feed ? 480000 : 420000, feed || undefined)
             const text = res.text.trim()
             if (!text) {
               return {
@@ -3316,11 +3378,20 @@ const HarnessPlugin = {
     // 7. Worker rows on the tool "execute.before" hook (see the section above
     //    for why this fires for subagent calls: one dispatch, every tool). Own
     //    guard block so a host that accepts "execute.after" but rejects
-    //    "execute.before" loses only the queued rows, never condensing.
+    //    "execute.before" loses only the queued rows and the temp redirect,
+    //    never condensing.
     try {
       // guarded: a host without tool hooks just loses worker rows, not activation
       if (typeof ctx?.tool?.hook !== "function") throw new Error("ctx.tool.hook unavailable")
       await ctx.tool.hook("execute.before", async (event: Rec) => {
+        // Temp redirect first: TMPDIR confines what a tool asks the OS for,
+        // never a /tmp path the model typed into its own command (that is how
+        // /tmp/opencode/scratchpad appeared). Rewrite before the shell runs.
+        try {
+          redirectSystemTemp(event, tempRoot, log)
+        } catch {
+          /* never break tool execution */
+        }
         // Record session mapping for execute.after retrieval
         try {
           const wid = String(event?.id ?? event?.callID ?? "")
@@ -3362,5 +3433,5 @@ const HarnessPlugin = {
   },
 }
 
-export { detectSecretSpans, redactText, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult }
+export { detectSecretSpans, redactText, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp }
 export default HarnessPlugin

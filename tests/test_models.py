@@ -247,6 +247,82 @@ def test_stale_failed_pin_is_never_selected(tmp_path, monkeypatch):
     assert rows["explore"]["pin"] == "freeco/tiny-free#low"  # cheap work unharmed
 
 
+def test_route_backup_lands_on_a_different_provider(tmp_path, monkeypatch):
+    """The fallback pin is the backup for "that provider is down right now":
+    it must sit on a different provider, never a same-provider sibling."""
+    home = _home(tmp_path, monkeypatch)
+    now = int(time.time())
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": now,
+         "models": ["acme/strong-a", "acme/strong-b", "zeta/strong-z"]}))
+    dev = json.loads((home / "models-dev.json").read_text())
+    dev["providers"]["acme"]["models"]["strong-a"] = _meta(10, 30)
+    dev["providers"]["acme"]["models"]["strong-b"] = _meta(10, 30)
+    dev["providers"]["zeta"] = {"models": {"strong-z": _meta(10, 30)}}
+    (home / "models-dev.json").write_text(json.dumps(dev))
+    from harness import models as M
+    deep = {r["role"]: r for r in M.route(CFG)}["deep"]
+    assert deep["pin"] == "acme/strong-a#high"
+    assert deep["fallback_pin"] == "zeta/strong-z#high"
+
+
+def test_check_roles_does_not_probe_twin_gateways_of_a_failed_model(
+        tmp_path, monkeypatch):
+    """One failure must skip the other gateways serving the same weights —
+    probing Ultra on kilo, then opencode, then openrouter is the loop."""
+    home = _home(tmp_path, monkeypatch)
+    now = int(time.time())
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": now, "models": ["acme/strong-one", "zeta/strong-two"]}))
+    dev = json.loads((home / "models-dev.json").read_text())
+    dev["providers"]["zeta"] = {"models": {"strong-two": _meta(10, 30)}}
+    (home / "models-dev.json").write_text(json.dumps(dev))
+    from harness import models as M
+    monkeypatch.setattr(M, "upstream_key", lambda m, index=None: {
+        "acme/strong-one": "one-family",
+        "zeta/strong-two": "one-family"}.get(m, m))
+    calls = []
+    monkeypatch.setattr(M, "_probe", lambda pin, cwd, t: calls.append(pin) or {
+        "ok": False, "reason": "provider.no-route: Model unavailable",
+        "cost": 0.0, "reply": "",
+        "error": "provider.no-route: Model unavailable"})
+    M.check_roles(CFG, ["deep"], tmp_path)
+    assert calls == ["acme/strong-one#high"], \
+        "a failed model must not be re-probed on a twin gateway"
+
+
+def test_benchmark_score_settles_an_equal_fit_tie(tmp_path, monkeypatch):
+    _two_strong_home(tmp_path, monkeypatch)
+    from harness import models as M
+    monkeypatch.setattr(M, "_BENCH_PATTERNS", [
+        {"match": "*strong-one*", "score": 40, "source": "test"},
+        {"match": "*strong-two*", "score": 80, "source": "test"},
+    ])
+    deep = {r["role"]: r for r in M.route(CFG)}["deep"]
+    assert deep["pin"] == "acme/strong-two#high"
+    assert deep["score"] == 80 and deep["bench"] == "test"
+
+
+def test_newer_release_outranks_a_bigger_context(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    now = int(time.time())
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": now,
+         "models": ["freeco/tiny-free", "acme/strong-one", "acme/strong-two"]}))
+    older = _meta(10, 30, 1000000)
+    older["released"] = "2026-01-01"
+    newer = _meta(10, 30, 200000)
+    newer["released"] = "2026-09-01"
+    dev = json.loads((home / "models-dev.json").read_text())
+    dev["providers"]["acme"]["models"]["strong-one"] = older
+    dev["providers"]["acme"]["models"]["strong-two"] = newer
+    (home / "models-dev.json").write_text(json.dumps(dev))
+    from harness import models as M
+    deep = {r["role"]: r for r in M.route(CFG)}["deep"]
+    assert deep["pin"] == "acme/strong-two#high"
+    assert deep["released"] == "2026-09-01"
+
+
 def test_installed_strong_agent_never_wears_a_cross_tier_pin(tmp_path, monkeypatch):
     """Opt-in path (`models.pin_agents: true`): `expected_agent_files` renders
     the routing rule — a strong agent wears either a strong pin or none; the
@@ -286,13 +362,13 @@ def test_agent_files_default_to_per_call_models(tmp_path, monkeypatch):
     assert "model:" not in head
 
 
-def test_tier_pattern_order_puts_strong_free_models_first(tmp_path, monkeypatch):
+def test_tier_patterns_and_benchmark_table_take_precedence(tmp_path, monkeypatch):
     """Specific curated rows must precede the `*-free` catch-all (first match
-    wins, ordering is load-bearing): a strong free model stays strong, and
-    beam-free is a MID worker, never the free-cheap universal donor."""
+    wins, ordering is load-bearing), and the benchmark table overrides a tier
+    the sites contradict: Ultra drops out of `strong`, Beam rises into it."""
     _home(tmp_path, monkeypatch)
     from harness import models as M
-    assert M.classify("nova/nemotron-3-ultra")["tier"] == "strong"
+    assert M.classify("nova/nemotron-3-ultra")["tier"] == "mid"  # benchmark demotion
     assert M.classify("nova/nemotron-3-super")["tier"] == "mid"
     assert M.classify("nova/nemotron-lightning-1")["tier"] == "cheap"
     assert M.classify("nova/inkling-small-2")["tier"] == "mid"
@@ -301,10 +377,34 @@ def test_tier_pattern_order_puts_strong_free_models_first(tmp_path, monkeypatch)
     assert M.classify("core/flint-v1.0")["tier"] == "mid"
     reg = {"openrouter": {"models": {"beam-free": _meta(0, 0)}}}
     beam = M.classify("openrouter/beam-free", reg)
-    assert (beam["tier"], beam["free"]) == ("mid", True)
+    assert (beam["tier"], beam["free"]) == ("strong", True)  # benchmark promotion
     ultra = M.classify("nova/nemotron-3-ultra")
     assert {"reasoning", "code"} <= set(ultra["strengths"])
+    assert ultra["score"] and ultra["bench"], "benchmark grade must be attached"
     assert M.classify("zzz/random-free")["tier"] == "cheap"  # catch-all intact
+    assert M.classify("zzz/random-free")["score"] is None  # unbenchmarked stays"]
+
+
+def test_a_used_gateway_wins_the_tiebreak(tmp_path, monkeypatch):
+    """Equal models: the gateway this machine has actually called leads the one
+    nobody called. Alphabetical order used to put an unauthenticated gateway
+    ahead of a proven one."""
+    home = _home(tmp_path, monkeypatch)
+    now = int(time.time())
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": now,
+         "models": ["alpha/space-bunny-free", "zulu/space-bunny-free"]}))
+    (home / "models-dev.json").write_text(json.dumps({
+        "refreshed_at": now,
+        "providers": {
+            "alpha": {"models": {"space-bunny-free": _meta(0, 0)}},
+            "zulu": {"models": {"space-bunny-free": _meta(0, 0)}},
+        }}))
+    (home / "usage.jsonl").write_text(json.dumps(
+        {"id": "u1", "provider": "zulu", "at": int(now * 1000)}) + "\n")
+    from harness import models as M
+    rows = {r["role"]: r for r in M.route(CFG)}
+    assert rows["deep"]["pin"].startswith("zulu/"), rows["deep"]
 
 
 def test_model_health_reports_a_dead_provider(tmp_path, monkeypatch):
@@ -318,6 +418,69 @@ def test_model_health_reports_a_dead_provider(tmp_path, monkeypatch):
     # routing never sends a role to a model behind the dead provider
     assert all(not r["model"].startswith("acme/")
                for r in M.route(CFG))
+
+
+def test_invalid_request_never_retires_the_provider():
+    """A model-specific error ("Model is unavailable", an oversized
+    max_tokens) must not hide the gateway's healthy siblings."""
+    from harness import models as M
+    ledger = {}
+    M._mark_provider(ledger, "acme/strong-one#high",
+                     {"ok": False,
+                      "error": "provider.invalid-request: Model is unavailable."})
+    assert "__prov__:acme" not in ledger
+
+
+def test_quota_is_scoped_to_the_failing_price_class(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    now = int(time.time())
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": now, "models": ["acme/strong-one", "acme/tiny-free"]}))
+    dev = json.loads((home / "models-dev.json").read_text())
+    dev["providers"]["acme"]["models"]["tiny-free"] = _meta(0, 0)
+    (home / "models-dev.json").write_text(json.dumps(dev))
+    from harness import models as M
+    ledger = {}
+    M._mark_provider(ledger, "acme/strong-one#high", {
+        "ok": False,
+        "error": "provider.quota: Add credits to continue, or switch to a free model"})
+    assert ledger["__prov__:acme"]["scope"] == "paid"
+    assert M._provider_dead("acme/strong-one", 1800, ledger)[0] is True
+    assert M._provider_dead("acme/tiny-free", 1800, ledger)[0] is False
+    # the reverse: a free tier exhausted does not prove the paid models are out
+    ledger2 = {}
+    M._mark_provider(ledger2, "acme/tiny-free#low", {
+        "ok": False, "error": "provider.quota: free tier exhausted"})
+    assert ledger2["__prov__:acme"]["scope"] == "free"
+    assert M._provider_dead("acme/tiny-free", 1800, ledger2)[0] is True
+    assert M._provider_dead("acme/strong-one", 1800, ledger2)[0] is False
+
+
+def test_model_health_respects_a_scoped_provider_row(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    now = int(time.time())
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": now, "models": ["acme/strong-one", "acme/tiny-free"]}))
+    dev = json.loads((home / "models-dev.json").read_text())
+    dev["providers"]["acme"]["models"]["tiny-free"] = _meta(0, 0)
+    (home / "models-dev.json").write_text(json.dumps(dev))
+    (home / "models-health.json").write_text(json.dumps({
+        "__prov__:acme": {"ok": False, "reason": "provider.quota: no credits",
+                           "scope": "paid", "checked_at": now}}))
+    from harness import models as M
+    assert M.model_health("acme/strong-one")[0] == "dead"
+    assert M.model_health("acme/tiny-free") == ("unchecked", "")
+
+
+def test_benchmark_table_is_shipped_and_loads():
+    from pathlib import Path
+    from harness import models as M
+    patterns, as_of = M._benchmarks()
+    assert patterns and as_of, "model-benchmarks.json did not load"
+    root = Path(__file__).resolve().parent.parent
+    assert "data/model-benchmarks.json" in (root / "pyproject.toml").read_text()
 
 
 # ---------------------------------------------------------------------------
@@ -357,11 +520,14 @@ def test_sync_writes_recent_model(tmp_path, monkeypatch):
     assert "recentco/only-model" in data["models"]
 
 
-def test_classify_nemotron_free_is_strong_and_free(tmp_path, monkeypatch):
+def test_classify_nemotron_free_is_free_and_benchmark_demoted(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch)
     from harness import models as M
     c = M.classify("kilo/nvidia/nemotron-3-ultra-550b-a55b:free")
-    assert (c["tier"], c["free"]) == ("strong", True)
+    # the model is still free, but the benchmark table demotes the old
+    # "strong" claim: ranking must not hand it every strong role again.
+    assert (c["tier"], c["free"]) == ("mid", True)
+    assert c["score"] and "BenchLM" in c["bench"]
 
 
 def test_new_strong_patterns_classify_strong(tmp_path, monkeypatch):
@@ -645,3 +811,121 @@ def test_a_proven_council_winner_outranks_a_cheaper_neutral_peer(tmp_path, monke
     deep = {r["role"]: r for r in M.route(CFG)}["deep"]
     assert deep["pin"] == "acme/strong-two#high"
     assert deep["standing"]["wins"] == 3
+
+
+# ---------------------------------------------------------------------------
+# The owner chooses the model; routing chooses only the reasoning variant.
+# ---------------------------------------------------------------------------
+
+def test_explicit_role_model_bypasses_the_tier_envelope(tmp_path, monkeypatch):
+    """A strong model explicitly pinned to a cheap role used to be filtered out
+    by route()'s tier envelope and the role went out unpinned. The owner's pin
+    is a decision, not a candidate."""
+    _home(tmp_path, monkeypatch)
+    cfg = json.loads(json.dumps(CFG))
+    cfg["models"]["routes"]["explore"]["model"] = "acme/strong-one"
+    from harness import models as M
+    row = M.route(cfg, roles=["explore"])[0]
+    assert row["pin"] == "acme/strong-one#low"
+    assert row["source"] == "role"
+    assert row["tier"] == "strong" and row["wanted_tier"] == "cheap"
+    assert row["fallback_pin"] == ""
+    assert "pinned by config" in row["note"]
+
+
+def test_global_model_runs_every_role_at_its_own_variant(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch)
+    cfg = json.loads(json.dumps(CFG))
+    cfg["models"]["model"] = "acme/strong-one"
+    cfg["models"]["routes"]["explore"]["variant"] = "low"
+    cfg["models"]["routes"]["deep"]["variant"] = "max"
+    from harness import models as M
+    rows = {r["role"]: r for r in M.route(cfg)}
+    assert rows["explore"]["pin"] == "acme/strong-one#low"
+    assert rows["deep"]["pin"] == "acme/strong-one#max"
+    assert rows["explore"]["source"] == "manual"
+    assert rows["deep"]["source"] == "manual"
+    assert rows["explore"]["model"] == rows["deep"]["model"]
+
+
+def test_manual_model_trusts_a_variant_the_registry_does_not_list(tmp_path, monkeypatch):
+    """The registry is evidence, not a veto: the owner may know a gateway that
+    accepts an effort level models.dev does not advertise."""
+    _home(tmp_path, monkeypatch)
+    cfg = json.loads(json.dumps(CFG))
+    cfg["models"]["model"] = "acme/strong-one"
+    cfg["models"]["routes"]["deep"]["variant"] = "ultra"
+    from harness import models as M
+    deep = {r["role"]: r for r in M.route(cfg)}["deep"]
+    assert deep["pin"] == "acme/strong-one#ultra"
+
+
+def test_manual_failed_pin_is_reported_not_replaced(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch, {"acme/strong-one#low": _fail()})
+    cfg = json.loads(json.dumps(CFG))
+    cfg["models"]["model"] = "acme/strong-one"
+    cfg["models"]["routes"]["explore"]["variant"] = "low"
+    from harness import models as M
+    row = M.route(cfg, roles=["explore"])[0]
+    assert row["pin"] == "acme/strong-one#low"
+    assert row["health"] == "failed"
+    assert row["fallback_pin"] == ""
+    assert "probe failed" in row["note"]
+
+
+def test_check_roles_probes_only_the_manual_pin(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch)
+    cfg = json.loads(json.dumps(CFG))
+    cfg["models"]["model"] = "acme/strong-one"
+    cfg["models"]["routes"]["explore"]["variant"] = "low"
+    cfg["models"]["routes"]["deep"]["variant"] = "high"
+    from harness import models as M
+    calls = []
+
+    def fake_probe(pin, cwd, timeout):
+        calls.append(pin)
+        return {"ok": True, "reason": "", "cost": 0.0,
+                "reply": "OK", "error": ""}
+
+    monkeypatch.setattr(M, "_probe", fake_probe)
+    results = M.check_roles(cfg, ["explore", "deep"], tmp_path)
+    assert calls == ["acme/strong-one#low", "acme/strong-one#high"]
+    assert [r["ok"] for r in results] == [True, True]
+
+
+def test_check_roles_does_not_reprobe_a_fresh_manual_failure(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch, {"acme/strong-one#low": _fail()})
+    cfg = json.loads(json.dumps(CFG))
+    cfg["models"]["model"] = "acme/strong-one"
+    cfg["models"]["routes"]["explore"]["variant"] = "low"
+    from harness import models as M
+    monkeypatch.setattr(M, "_probe", lambda *a: (_ for _ in ()).throw(
+        AssertionError("fresh failure must not be re-probed")))
+    assert M.check_roles(cfg, ["explore"], tmp_path) == []
+
+
+def test_config_rejects_a_bare_manual_model_and_an_out_of_range_council():
+    import pytest
+    from harness.config import DEFAULT_CONFIG, _validate
+    bad = json.loads(json.dumps(DEFAULT_CONFIG))
+    bad["models"]["model"] = "no-provider"
+    with pytest.raises(ValueError, match="models.model"):
+        _validate(bad)
+    bad = json.loads(json.dumps(DEFAULT_CONFIG))
+    bad["models"]["council"]["size"] = 5
+    with pytest.raises(ValueError, match="council.size"):
+        _validate(bad)
+
+
+def test_default_routes_pin_the_builder_and_debugger_without_a_synced_pool(tmp_path, monkeypatch):
+    """The structured pipeline dispatches general for build and debug; those
+    roles must resolve even before `models sync` when the owner pinned a model."""
+    _home(tmp_path, monkeypatch)
+    from harness.config import DEFAULT_CONFIG
+    from harness import models as M
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    cfg["models"]["model"] = "acme/strong-one"
+    rows = {r["role"]: r for r in M.route(cfg, available_models=[])}
+    assert rows["general"]["pin"] == "acme/strong-one#medium"
+    assert rows["debugger"]["pin"] == "acme/strong-one#high"
+    assert rows["panel-lead"]["pin"] == "acme/strong-one#max"
