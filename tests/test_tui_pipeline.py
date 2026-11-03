@@ -48,6 +48,7 @@ const stage = (order: number, id: string, extra: any = {}) => ({
 const doc = {
   root: "/tmp/proj",
   sources: { defaults: true, user: null, project: null },
+  model: "acme/reason-9",
   max_spawns: 8,
   plan_when: [
     { id: "multi_file", text: "more than one file" },
@@ -80,11 +81,18 @@ const never = JSON.parse(JSON.stringify(always))
 never.stages[1].enabled = "auto"
 never.stages[1].council = "auto"
 
+const autoModel = JSON.parse(JSON.stringify(doc))
+autoModel.model = ""
+const swapped = JSON.parse(JSON.stringify(doc))
+swapped.model = "other/fast-1"
+
 console.log(JSON.stringify({
   defaults: pipelineLines(doc),
   project: pipelineLines(project),
   always: pipelineLines(always),
   never: pipelineLines(never),
+  autoModel: pipelineLines(autoModel),
+  swapped: pipelineLines(swapped),
   empty: pipelineLines({}),
 }))
 '''
@@ -121,6 +129,7 @@ def test_default_plan_lists_stages_workers_triggers_and_budget():
     assert "4 verify · test-engineer (+code-reviewer)" in lines, lines
     assert "5 report · no spawn" in lines, lines
     assert "plan auto · council auto" in lines, lines
+    assert "model acme/reason-9" in lines, lines
     # five default triggers, but the narrow row names two and counts the rest
     assert "when multi_file, ambiguous (+3)" in lines, lines
 
@@ -138,6 +147,25 @@ def test_project_override_shows_skipped_stage_note_and_narrow_triggers():
     assert "note build: keep the diff small" in lines, lines
     # an empty optional list must not print a dangling marker
     assert "4 verify · test-engineer" in lines, lines
+
+
+def test_the_model_line_tracks_models_model():
+    """`models.model` is part of the plan: changing only it moves the row.
+
+    The cache is keyed by the config file's mtime+size, so a change to any key
+    in those layers — including `models.model` — re-reads the document. This
+    pins the other half: the formatted row actually SHOWS that value, so the
+    refresh is visible instead of a hidden re-read.
+    """
+    out = _run()
+    if out is None:
+        print("node not found - Pipeline formatter case skipped")
+        return
+    assert "model auto (tier router)" in out["autoModel"], out["autoModel"]
+    assert "model other/fast-1" in out["swapped"], out["swapped"]
+    assert out["defaults"] != out["swapped"], "a model change must move the row"
+    diff = [a for a, b in zip(out["defaults"], out["swapped"]) if a != b]
+    assert diff == ["model acme/reason-9"], diff
 
 
 def test_plan_policy_reads_always_and_never_automatic():

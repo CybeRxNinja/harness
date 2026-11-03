@@ -48,7 +48,9 @@ Registered tools: `skills_list`, `skill_view`, `memory_recall`, `models_status`,
 `todowrite`, `todoread`, `wait`. `pipeline` reads the effective stage plan for
 the current project (defaults + the nearest `.opencode/harness.jsonc`); the
 orchestrator calls it once at task start and follows the returned order,
-workers, planning triggers, council policy and spawn budget. `todowrite`/`todoread` are the plan tools opencode 2.x dropped; they persist
+workers, owner model, planning triggers, council policy and spawn budget.
+`harness pipeline --check` validates every worker role against the installed
+agents (plus opencode's builtins) and exits 1 on a role that cannot spawn. `todowrite`/`todoread` are the plan tools opencode 2.x dropped; they persist
 into the harness todo space (`<project>/.opencode/harness/sessions.db` → `todos`,
 keyed by the opencode session id), which is also what the sidebar's Todo row and
 the compaction brief read — and every `todowrite` is **mirrored into opencode's
@@ -142,7 +144,7 @@ denied. Disable with `"secrets": {"exec_enabled": false}` in
 | target | what harness contributes |
 | --- | --- |
 | `home.footer.status` | `harness · 12% ctx · $0.03 · 5.9m tok`, click toggles the sidebar (pressure first, lifetime total last). The chip carries `flexGrow=1 flexShrink=1 minWidth=0` on purpose: opencode renders its own **version** text right after this slot with `flexShrink 0`, so a non-shrinking chip would push it off-screen — the chip truncates instead, the version stays |
-| `sidebar.content` | the stats rows: Window / Tokens / Models / Pipeline / Todo / Workers / Waits / Files / Skills / Agents / Memory, each click-to-expand (several at once). A row with no data stays visible but muted (label and value quiet, detail shows the empty hint), so a cold store never reads as a missing section; Waits still auto-expands while waits pend. The Pipeline row reads `harness pipeline --json` once per config state (cached by the config files' mtimes) and lists each stage, its workers, any SKIPPED stage, the planning triggers and the spawn budget — the same document the orchestrator gets from the `pipeline` tool. Any list past five rows ends with `… +N more` so counts always match their list |
+| `sidebar.content` | the stats rows: Window / Tokens / Models / Pipeline / Todo / Workers / Waits / Files / Skills / Agents / Memory, each click-to-expand (several at once). A row with no data stays visible but muted (label and value quiet, detail shows the empty hint), so a cold store never reads as a missing section; Waits still auto-expands while waits pend. The Pipeline row reads `harness pipeline --json` once per config state (cached by the config files' mtimes, so a `models.model` edit refreshes it too) and lists the effective model, each stage, its workers, any SKIPPED stage, the planning triggers and the spawn budget — the same document the orchestrator gets from the `pipeline` tool. Any list past five rows ends with `… +N more` so counts always match their list |
 | `sidebar.footer` | `harness · click a row` / `harness · N expanded` |
 | `app` | the `app` slot hosts the `ctx.keymap.layer` call (see below) |
 

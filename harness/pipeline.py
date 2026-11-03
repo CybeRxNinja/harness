@@ -163,6 +163,11 @@ def effective(cfg: dict, info: dict | None = None, root: str = ".") -> dict:
             "user": info.get("user"),
             "project": info.get("project"),
         },
+        # The owner's one model choice is part of the plan: every worker in
+        # every stage runs it at the role's variant. Empty = the legacy tier
+        # router picks per role. Keeping it in the document is what makes the
+        # sidebar row change when only `models.model` moved.
+        "model": str(((cfg or {}).get("models") or {}).get("model") or "").strip(),
         "stages": stages(cfg),
         "plan_when": plan_when(cfg),
         "max_spawns": max_spawns(cfg),
@@ -181,6 +186,7 @@ def summary(doc: dict) -> str:
     lines = [
         f"pipeline for {doc.get('root') or '.'}",
         f"source: {'; '.join(sources) or 'defaults'}",
+        f"model: {doc.get('model') or 'auto (tier router)'}",
     ]
     plan_disabled = False
     for s in doc.get("stages") or []:
@@ -222,3 +228,22 @@ def summary(doc: dict) -> str:
     lines.append("Follow this order. A SKIPPED stage does not run; each "
                  "`note` is a binding instruction.")
     return "\n".join(lines)
+
+
+def check(doc: dict, known: set[str] | list[str]) -> dict:
+    """Every worker role the plan names must resolve to a spawnable agent.
+
+    `known` is what this install can actually dispatch: the roles whose
+    `harness-<role>.md` file is installed plus opencode's own builtins. A
+    disabled stage is checked too — enabling it later must not turn a typo
+    into a failed spawn at task time.
+    """
+    known_roles = {str(r) for r in known}
+    roles: list[dict] = []
+    for s in doc.get("stages") or []:
+        for kind in ("workers", "optional"):
+            for role in s.get(kind) or []:
+                roles.append({"stage": s["id"], "kind": kind,
+                              "role": str(role), "ok": str(role) in known_roles})
+    missing = [r for r in roles if not r["ok"]]
+    return {"ok": not missing, "roles": roles, "missing": missing}

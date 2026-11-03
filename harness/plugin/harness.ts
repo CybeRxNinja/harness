@@ -2897,7 +2897,8 @@ const HarnessPlugin = {
           name: "pipeline",
           description:
             "Read THIS project's effective stage plan: ordered triage/plan/build/verify/report, the " +
-            "workers for each, planning triggers, council policy and spawn budget. Call once at task " +
+            "workers for each, the owner model they run, planning triggers, council policy and spawn " +
+            "budget. Call once at task " +
             "start; the returned plan is binding — a SKIPPED stage does not run and a stage `note` " +
             "is an instruction. It reads the project's `.opencode/harness.jsonc` layer.",
           input: { type: "object", properties: {}, additionalProperties: false },

@@ -37,9 +37,11 @@ def test_default_plan_is_the_five_stages_in_order(tmp_path, monkeypatch):
     assert verify["workers"] == ["test-engineer"]
     assert verify["optional"] == ["code-reviewer"]
     assert doc["max_spawns"] == 8
+    assert doc["model"] == ""
     assert [t["id"] for t in doc["plan_when"]] == [
         "multi_file", "ambiguous", "interface", "security", "hard_to_undo"]
     assert "1. triage — orchestrator (no spawn)" in doc["summary"]
+    assert "model: auto (tier router)" in doc["summary"]
     assert "spawn budget: 8" in doc["summary"]
 
 
@@ -74,6 +76,33 @@ def test_a_project_override_touches_only_what_it_names(tmp_path, monkeypatch):
     assert "plan when: disabled" in doc["summary"]
     assert "note: keep the diff small" in doc["summary"]
     assert str(root / ".opencode" / "harness.jsonc") in doc["summary"]
+
+
+def test_the_plan_carries_the_owner_model(tmp_path, monkeypatch):
+    """`models.model` belongs to the plan, so a change to it re-renders the plan.
+
+    The sidebar caches the document by config mtime+size; unless the document
+    itself contains the model, a `models.model`-only edit still looks stale.
+    """
+    from harness.config import load_config
+    from harness.pipeline import effective
+
+    root = _project(tmp_path, monkeypatch)
+    path = root / ".opencode" / "harness.jsonc"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"models": {"model": "acme/reason-9"}}))
+
+    cfg, info = load_config(root)
+    doc = effective(cfg, info, root)
+    assert doc["model"] == "acme/reason-9"
+    assert "model: acme/reason-9" in doc["summary"]
+
+    # the same layer, one key changed: the document moves with it
+    path.write_text(json.dumps({"models": {"model": "other/fast-1"}}))
+    cfg, info = load_config(root)
+    again = effective(cfg, info, root)
+    assert again["model"] == "other/fast-1"
+    assert again["summary"] != doc["summary"]
 
 
 def test_another_project_keeps_the_default_plan(tmp_path, monkeypatch):
@@ -146,6 +175,49 @@ def test_config_set_refuses_a_bad_stage_value(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         set_value(root, "pipeline.stages.plan.nope", True, "project")
     assert not (root / ".opencode" / "harness.jsonc").exists()
+
+
+def test_check_validates_roles_against_installed_agents(tmp_path, monkeypatch, capsys):
+    """`pipeline --check` fails before a task hits a role that cannot spawn."""
+    from harness import agents
+    from harness.cli import main
+
+    root = _project(tmp_path, monkeypatch)
+    where = tmp_path / "agents"
+    where.mkdir()
+    for role in ("plan-consultant", "plan-reviewer", "code-reviewer"):
+        (where / f"harness-{role}.md").write_text("---\n---\n")
+    monkeypatch.setattr(agents, "agents_dir", lambda: where)
+
+    assert main(["--root", str(root), "pipeline", "--check"]) == 1
+    out = capsys.readouterr().out
+    assert "test-engineer" in out and "harness-test-engineer.md" in out
+    assert "harness plugin install" in out
+    # the build stage's default worker is opencode's own builtin, not a file
+    assert "general" not in out
+
+    (where / "harness-test-engineer.md").write_text("---\n---\n")
+    assert main(["--root", str(root), "pipeline", "--check"]) == 0
+    assert "pipeline check: ok" in capsys.readouterr().out
+
+    assert main(["--root", str(root), "pipeline", "--check", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True and not report["missing"]
+    assert report["agents_dir"] == str(where)
+    assert {r["role"] for r in report["roles"]} == {
+        "plan-consultant", "plan-reviewer", "general", "test-engineer", "code-reviewer"}
+
+
+@pytest.mark.parametrize("enabled", [True, False, "auto"])
+def test_check_covers_skipped_stages_too(enabled):
+    """Turning a stage back on must not surface a missing agent at task time."""
+    from harness.pipeline import check
+
+    doc = {"stages": [{"id": "plan", "enabled": enabled,
+                      "workers": ["plan-consultant"], "optional": []}]}
+    report = check(doc, set())
+    assert [r["role"] for r in report["missing"]] == ["plan-consultant"]
+    assert report["roles"][0]["stage"] == "plan"
 
 
 def test_cli_prints_the_effective_plan_and_json(tmp_path, monkeypatch, capsys):

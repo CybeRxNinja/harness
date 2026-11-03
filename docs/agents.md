@@ -117,8 +117,10 @@ re-verifications. So the orchestrator plans the **whole stage sequence before
 the first spawn** and stops at the first stage that proves the task. That
 sequence is **per project**: at task start the orchestrator calls the `pipeline`
 tool (`harness pipeline --json`), which returns the effective ordered stages,
-workers, `plan_when` triggers, council policy and `max_spawns` from the nearest
-`.opencode/harness.jsonc`. The defaults below apply when a project sets nothing;
+workers, owner model (`models.model`), `plan_when` triggers, council policy and
+`max_spawns` from the nearest `.opencode/harness.jsonc`. The `pipeline --check`
+CLI flag verifies the workers against the installed agents. The defaults below
+apply when a project sets nothing;
 a project can disable a stage, change its workers, narrow the triggers, drop the
 optional reviewer or lower the budget without reinstalling agents (see
 `docs/config.md`).

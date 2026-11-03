@@ -21,10 +21,23 @@ def cmd_doctor(args) -> int:
     return 0
 
 
+def _pipeline_check_text(report: dict) -> str:
+    if report["ok"]:
+        return (f"pipeline check: ok — {len(report['roles'])} worker role(s) "
+                "resolve to installed agents")
+    lines = [f"pipeline check: {len(report['missing'])} worker role(s) not installed"]
+    for row in report["missing"]:
+        lines.append(f"  {row['stage']} · {row['kind']} {row['role']} — "
+                     f"no harness-{row['role']}.md")
+    lines.append(f"  agents: {report['agents_dir']}")
+    lines.append("  fix: harness plugin install")
+    return "\n".join(lines)
+
+
 def cmd_pipeline(args) -> int:
     """Print the effective per-project stage plan (defaults + project layer)."""
     from .config import load_config
-    from .pipeline import effective
+    from .pipeline import check, effective
     root = _root(args)
     cfg, info = load_config(root)
     try:
@@ -32,6 +45,18 @@ def cmd_pipeline(args) -> int:
     except ValueError as e:
         print(f"pipeline: {e}")
         return 2
+    if getattr(args, "check", False):
+        # The plan is only followable if every role it names can be spawned:
+        # installed harness-* agents plus opencode's own builtins. Stale
+        # installs and typos both fail here, before a task hits them.
+        from .agents import BUILTIN_ROLES, agents_dir, installed_roles
+        report = check(doc, installed_roles() | BUILTIN_ROLES)
+        report["agents_dir"] = str(agents_dir())
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+        else:
+            print(_pipeline_check_text(report))
+        return 0 if report["ok"] else 1
     if getattr(args, "json", False):
         print(json.dumps(doc, indent=2))
     else:
@@ -1146,6 +1171,8 @@ def build_parser() -> argparse.ArgumentParser:
     g.set_defaults(fn=cmd_config)
     pp = sub.add_parser("pipeline", help="effective per-project stage plan")
     pp.add_argument("--json", action="store_true")
+    pp.add_argument("--check", action="store_true",
+                    help="validate worker roles against installed agents")
     pp.set_defaults(fn=cmd_pipeline)
     mc = sub.add_parser("mcp", help="MCP servers: list/add/remove (opencode owns the config)")
     mc.add_argument("mcp_action", nargs="?", default="list",

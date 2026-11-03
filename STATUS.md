@@ -1,6 +1,6 @@
 # Harness — status
 
-`python -m pytest -q` → **443 passed, 8 skipped** (`HARNESS_MOCK=1`, as CI runs it);
+`python -m pytest -q` → **449 passed, 8 skipped** (`HARNESS_MOCK=1`, as CI runs it);
 `node --test` → **48 passed** across the plugin suites.
 The headless CLI path was retired (9 modules + 4 commands deleted; live features run in the
 plugin) — history lives in `git log`; this file is current state only.
@@ -80,9 +80,11 @@ tool (`harness pipeline --json`), which resolves the effective plan from the nea
 order, each stage's `enabled`/`workers`/`optional`/`note`, the `plan_when` triggers, the plan
 stage's `council` policy and `max_spawns`. A project can disable a stage, swap its workers,
 narrow the planning triggers or lower the budget; partial overrides deep-merge with the
-defaults, unknown stage ids/fields/triggers are refused, and the change takes effect on the
-next task without reinstalling the agents. The prompt keeps the defaults as a fallback for
-clients where the tool is unavailable.
+defaults, unknown stage ids/fields/triggers are refused, and the change takes effect on the next task without reinstalling the agents. The prompt keeps the defaults as a fallback for
+clients where the tool is unavailable. The document also carries the owner model
+(`models.model`, or `auto (tier router)`), so the sidebar Pipeline row reflects a model change;
+`harness pipeline --check` verifies every worker role resolves to an installed harness agent or
+an opencode builtin and exits 1 on a role that cannot spawn.
 
 ## Skills, agents and MCP handling
 

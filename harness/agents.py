@@ -49,6 +49,16 @@ def agent_id(name: str) -> str:
     return f"{PREFIX}{name}"
 
 
+# Agents opencode provides itself: a plan may name them with no harness-* file.
+BUILTIN_ROLES = frozenset({"general", "build", "plan"})
+
+
+def installed_roles() -> set[str]:
+    """Worker roles whose harness-<role>.md file is present in the agents dir."""
+    return {p.stem[len(PREFIX):] for p in agents_dir().glob(f"{PREFIX}*.md")
+            if p.is_file()}
+
+
 def _render_perms(perm: dict | None) -> list[str]:
     if not isinstance(perm, dict):
         perm = {}

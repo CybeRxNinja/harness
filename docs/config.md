@@ -58,6 +58,11 @@ with `council: auto`; `build` runs `general`; `verify` runs `test-engineer`
 with `code-reviewer` optional for a named risk; `report` is the orchestrator's
 final write-up.
 
+The document also carries `models.model` (`auto (tier router)` when empty): the
+single model every worker role runs at its own reasoning variant. That keeps the
+plan complete for the agent and lets the sidebar row change when the owner
+changes only the model.
+
 ```jsonc
 {
   "pipeline": {
@@ -87,9 +92,16 @@ and reported by `harness pipeline` rather than silently ignored. A partial
 project override inherits every key it does not name, so `{"plan": {"enabled":
 false}}` disables planning without restating the other stages.
 
+`harness pipeline --check` validates every `workers`/`optional` role in the
+plan against the agents this install can actually spawn: the `harness-<role>.md`
+files in opencode's agents dir plus its builtins (`general`, `build`, `plan`).
+A disabled stage is checked too, and a missing role exits 1 with the install
+command, so a typo or a stale install fails at the plan, not mid-task.
+
 ```bash
 harness pipeline                         # the effective plan + its source
 harness pipeline --json                  # same document the agent tool reads
+harness pipeline --check                 # every worker role installed?
 harness config set pipeline.stages.plan.enabled false --scope project
 harness config set pipeline.max_spawns 4 --scope project
 ```

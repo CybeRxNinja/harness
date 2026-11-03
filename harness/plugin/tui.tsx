@@ -915,6 +915,12 @@ function pipelineLines(doc: Rec): string[] {
   const source = doc?.sources?.project ? "project"
     : doc?.sources?.user ? "user" : "defaults"
   const lines = [`source ${source} · spawns ${Number(doc?.max_spawns ?? 0)}`]
+  // The owner's one model choice is part of the plan (every worker runs it at
+  // the role's variant). Keeping it in the row is what makes a `models.model`
+  // change visible: the config stamp already covers that file, so the next
+  // pass re-reads the document rather than serving the old plan.
+  const model = String(doc?.model ?? "").trim()
+  lines.push(model ? `model ${wcut(model, 34)}` : "model auto (tier router)")
   // Panel roles are prefixed with their stage; dropping that prefix is what
   // keeps the plan stage's two workers inside one row (`consultant+reviewer`).
   const names = (list: unknown[]) => list.map(String)

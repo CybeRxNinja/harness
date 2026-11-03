@@ -1,6 +1,6 @@
 [![ci](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml)
 [![release](https://github.com/CybeRxNinja/harness/actions/workflows/release.yml/badge.svg)](https://github.com/CybeRxNinja/harness/releases)
-[![tests](https://img.shields.io/badge/tests-443%20passing-brightgreen)](.github/workflows/ci.yml)
+[![tests](https://img.shields.io/badge/tests-449%20passing-brightgreen)](.github/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![release](https://img.shields.io/github/v/tag/CybeRxNinja/harness?filter=plugin-v*&label=plugin)](https://github.com/CybeRxNinja/harness/releases/latest)
 
@@ -41,7 +41,7 @@ and re-runnable locally (the former live smoke is removed):
 | worker rows reach a terminal state | `tests/test_rlm.py`: `is_terminal` / `worker_timeout` readers behind `harness doctor` (live routing is opencode's native `task` tool) |
 | entrypoints never break a boot | `tests/test_plugin.py` transpiles both files with `Bun.Transpiler`; bad `setup()` returns are pinned by tests |
 | the model's plan lands in the harness todo space | verified on a real server: `opencode run "…call todowrite…"` → rows landed in `<project>/.opencode/harness/sessions.db` under the run's session id, painted by the panel off a real pty capture |
-| 443 tests pass (8 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` |
+| 449 tests pass (8 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` |
 | the bun-gated half runs too | with `bun` on PATH the suite runs the plugin's real activation/feature matrix (57 in `tests/test_plugin.py`) instead of skipping it; without bun those 8 skip, nothing fails |
 
 Latest release: **[`plugin-v0.17`](https://github.com/CybeRxNinja/harness/releases/tag/plugin-v0.17)**
@@ -85,18 +85,21 @@ opencode v2:
   cross-checks the anonymized answers to a recorded verdict.
 - **Per-project pipeline** — `pipeline` reads the effective
   triage/plan/build/verify/report plan from the nearest
-  `.opencode/harness.jsonc` (stages, workers, planning triggers, council
-  policy, spawn budget). The orchestrator follows it at task start, so a project
-  can change its own process without reinstalling agents.
+  `.opencode/harness.jsonc` (stages, workers, the owner model, planning
+  triggers, council policy, spawn budget). The orchestrator follows it at task
+  start, so a project can change its own process without reinstalling agents;
+  `harness pipeline --check` refuses a plan naming an agent that is not
+  installed.
 - **Risk-gated shell policy** — opencode permissions generated from
   `harness/risk.py`, so the model's advice and the host's enforcement are the
   same object: reads/fetches/tests run free, destructive commands ask with a
   reason.
 - **Sidebar panel** (`tui.tsx`) — opencode's own row grammar and theme keys:
-  Window (last-message context gauge), Tokens (+$), Models (provider + model + steps), Todo
+  Window (last-message context gauge), Tokens (+$), Models (provider + model + steps),
+  Pipeline (the effective stage plan + owner model), Todo
   (auto-expands as the plan changes), Workers (live `task` children: occupancy plus the
-  newest rows with age), Waits (pending `wait` countdowns, auto-expands), Skills, Agents,
-  Memory; several rows can be expanded at once;
+  newest rows with age), Waits (pending `wait` countdowns, auto-expands), Files, Skills,
+  Agents, Memory; several rows can be expanded at once;
   footer chip `harness · 9.6k tok · $0.00` toggles it. Details and the loader/TUI
   traps this survives: `harness/plugin/README.md`.
 
