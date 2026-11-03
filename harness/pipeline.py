@@ -164,16 +164,24 @@ def effective(cfg: dict, info: dict | None = None, root: str = ".") -> dict:
             "project": info.get("project"),
         },
         # The owner's one model choice is part of the plan: every worker in
-        # every stage runs it at the role's variant. Empty = the legacy tier
-        # router picks per role. Keeping it in the document is what makes the
-        # sidebar row change when only `models.model` moved.
-        "model": str(((cfg or {}).get("models") or {}).get("model") or "").strip(),
+        # every stage runs it at the role's variant. It defaults to the model
+        # opencode itself runs with, so the plan and `models route` cannot
+        # disagree; empty only when no model is configured anywhere, and then
+        # the legacy tier router picks per role. Keeping it in the document is
+        # what makes the sidebar row change when the model moves.
+        "model": _owner(cfg)[0],
+        "model_source": _owner(cfg)[1],
         "stages": stages(cfg),
         "plan_when": plan_when(cfg),
         "max_spawns": max_spawns(cfg),
     }
     doc["summary"] = summary(doc)
     return doc
+
+
+def _owner(cfg: dict) -> tuple[str, str]:
+    from .config import owner_model  # config imports this module at import time
+    return owner_model(cfg or {})
 
 
 def summary(doc: dict) -> str:
@@ -186,7 +194,9 @@ def summary(doc: dict) -> str:
     lines = [
         f"pipeline for {doc.get('root') or '.'}",
         f"source: {'; '.join(sources) or 'defaults'}",
-        f"model: {doc.get('model') or 'auto (tier router)'}",
+        f"model: {doc.get('model') or 'auto (tier router)'}"
+        + (f" (from {doc['model_source']})"
+           if doc.get("model") and doc.get("model_source") != "models.model" else ""),
     ]
     plan_disabled = False
     for s in doc.get("stages") or []:

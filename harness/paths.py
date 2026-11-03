@@ -11,6 +11,7 @@ doctor` ended up reporting "plugin missing" for a correctly installed plugin.
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -47,6 +48,26 @@ def project_config_file(project_dir: str | Path) -> Path:
     override was accepted and then silently ignored.
     """
     return Path(project_dir).resolve() / ".opencode" / "harness.jsonc"
+
+
+def opencode_default_model() -> str:
+    """The `model` opencode itself will run with: user config, then cwd.
+
+    This is the session's model — the one the orchestrator is already using.
+    Worker routing must default to it instead of inventing a different model
+    per role; only the reasoning variant varies. Empty means opencode has no
+    `model` key either, and only then does the legacy tier router apply.
+    """
+    for cand in (opencode_config_dir() / "opencode.json",
+                 Path.cwd() / "opencode.json"):
+        try:
+            d = json.loads(cand.read_text())
+            m = str(d.get("model", "")).strip()
+            if m:
+                return m
+        except Exception:
+            continue
+    return ""
 
 
 def opencode_config_dir() -> Path:

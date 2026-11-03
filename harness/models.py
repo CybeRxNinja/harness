@@ -43,8 +43,8 @@ import urllib.request
 from pathlib import Path
 
 from . import usage
-from .config import user_dir
-from .paths import state_file
+from .config import owner_model, user_dir
+from .paths import opencode_default_model, state_file
 
 MODELS_DEV_URL = "https://models.dev/api.json"
 AVAILABLE_TTL_S = 7 * 24 * 3600
@@ -58,21 +58,6 @@ BENCH_STALE_DAYS = 90  # after this the curated benchmark table wants a refresh
 # Session default (unchanged)
 # ---------------------------------------------------------------------------
 
-def _opencode_config_model() -> str:
-    """The user's configured default model from opencode.json (any scope)."""
-    base = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    for cand in (Path(base) / "opencode" / "opencode.json",
-                  Path.cwd() / "opencode.json"):
-        try:
-            d = json.loads(cand.read_text())
-            m = str(d.get("model", "")).strip()
-            if m:
-                return m
-        except Exception:
-            continue
-    return ""
-
-
 def resolve_model(model: str = "", cfg: dict | None = None) -> str:
     """Explicit `provider/model` passes through; anything else (empty, bare
     profile names, legacy router ids like tag:*/auto-fastest) resolves to the
@@ -83,7 +68,7 @@ def resolve_model(model: str = "", cfg: dict | None = None) -> str:
     prof = str((cfg.get("model_profile") or "")).strip()
     if "/" in prof:  # HARNESS_MODEL=provider/model flows through here
         return prof
-    user_default = _opencode_config_model()
+    user_default = opencode_default_model()
     if user_default:
         return user_default
     raise RuntimeError(
@@ -1064,7 +1049,11 @@ def route(cfg: dict, roles: list[str] | None = None,
     # a half-empty candidate walk (`--roles deep` once reported a paid
     # unverified model while the full route answered with another). One
     # check, one answer, whichever slice you ask for.
-    manual_model = str(cfgm.get("model") or "").strip()
+    # The owner's model is whichever one the session already runs on
+    # (`models.model`, else HARNESS_MODEL, else opencode.json). Every role
+    # keeps it and varies only the reasoning variant; the tier router is the
+    # last resort for an install with no model configured anywhere.
+    manual_model, manual_from = owner_model(cfg)
     for role, spec in role_routes(cfg).items():
         spec = spec if isinstance(spec, dict) else {}
         pinned_model = str(spec.get("model") or manual_model or "").strip()
@@ -1100,7 +1089,7 @@ def route(cfg: dict, roles: list[str] | None = None,
             chosen, state, entry = ranked[0]
             reason = str((entry or {}).get("reason") or "")
             origin = ("pinned by config" if spec.get("model")
-                      else "owner model from models.model")
+                      else f"owner model from {manual_from}")
             if note and note != "pinned by config":
                 origin = f"{origin}; {note}"
             if state == "failed":
@@ -1272,7 +1261,7 @@ def check_roles(cfg: dict, roles: list[str], project: str | Path = ".") -> list[
     ledger = load_health()
     out: list[dict] = []
     routes = role_routes(cfg)
-    manual_model = str(cfgm.get("model") or "").strip()
+    manual_model, _manual_from = owner_model(cfg)
     for role in roles:
         spec = routes.get(role)
         if not isinstance(spec, dict):

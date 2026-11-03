@@ -105,6 +105,29 @@ def test_the_plan_carries_the_owner_model(tmp_path, monkeypatch):
     assert again["summary"] != doc["summary"]
 
 
+def test_the_plan_defaults_to_the_session_model(tmp_path, monkeypatch):
+    """Empty `models.model` is not 'no model': it is the model opencode runs.
+
+    The plan feeds the sidebar and the orchestrator, so it must name the same
+    model `models route` dispatches instead of claiming the tier router.
+    """
+    from harness.config import load_config
+    from harness.pipeline import effective
+
+    root = _project(tmp_path, monkeypatch)
+    cfgdir = tmp_path / "cfg"
+    (cfgdir / "opencode").mkdir(parents=True)
+    (cfgdir / "opencode" / "opencode.json").write_text(
+        json.dumps({"model": "acme/session-1"}))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfgdir))
+
+    cfg, info = load_config(root)
+    doc = effective(cfg, info, root)
+    assert doc["model"] == "acme/session-1"
+    assert doc["model_source"] == "opencode.json"
+    assert "model: acme/session-1 (from opencode.json)" in doc["summary"]
+
+
 def test_another_project_keeps_the_default_plan(tmp_path, monkeypatch):
     """Per project means per project: a sibling checkout must not inherit it."""
     from harness.config import load_config

@@ -38,6 +38,11 @@ def pytest_configure(config):
 # purpose: during the suite the project's scratch dir is the only place a temp
 # file is allowed to land.
 os.environ["TMPDIR"] = str(SCRATCH)
+# Worker routing defaults to the model opencode itself runs with, read from
+# $XDG_CONFIG_HOME/opencode/opencode.json. Point that at an empty project-local
+# dir so the developer's own model cannot decide what the suite asserts; a test
+# that wants one writes its own file and monkeypatches the same variable.
+os.environ["XDG_CONFIG_HOME"] = str(SCRATCH / "xdg")
 # ...and pin the module global directly: gettempdir() caches its answer, and
 # pytest's own startup may have already asked before this file imported.
 tempfile.tempdir = str(SCRATCH)

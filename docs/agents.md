@@ -50,13 +50,16 @@ ledger used to close a plan box on a verified turn; todos are the plan now.) See
 ## Which model runs which job
 
 You choose the model; harness chooses the reasoning depth. `models.model` is
-the one `provider/model` every worker role runs. `models.routes.<role>.variant`
-selects `low`/`medium`/`high`/`max` for that role — recon is low, the builder
-and test engineer medium, planning/review/security high, the council lead max —
-and a role can still override the model with `models.routes.<role>.model`.
-`harness models route` returns the concrete `provider/model#variant` pin
-(`docs/config.md` lists the keys). Leave `models.model` empty to use the legacy
-tier router; tier, benchmark and fallback rules then apply as before.
+the one `provider/model` every worker role runs; leave it empty and the router
+uses the model the session already runs on (`HARNESS_MODEL`, else `opencode.json`'
+s`model`) — never a different model than the orchestrator.
+`models.routes.<role>.variant` selects `low`/`medium`/`high`/`max` for that role
+— recon is low, the builder and test engineer medium, planning/review/security
+high, the council lead max — and a role can still override the model with
+`models.routes.<role>.model`. `harness models route` returns the concrete
+`provider/model#variant` pin (`docs/config.md` lists the keys). The legacy tier
+router runs per role only when no model is configured anywhere; tier, benchmark
+and fallback rules then apply as before.
 
 The pin is checked **before** it is dispatched. It carries the verdict of a
 real one-line request through opencode:

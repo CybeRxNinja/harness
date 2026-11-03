@@ -966,9 +966,10 @@ function pipelineLines(doc: Rec): string[] {
  * The project's effective plan, read ONCE per config state. `harness pipeline
  * --json` owns defaults, layering and validation; the sidebar only formats its
  * answer, so the panel can never show a plan the orchestrator was not given.
- * The key is the directory plus the mtimes of every config file the plan reads
- * (project file, ancestor overrides, user layer), so editing config refreshes
- * the row on the next pass without one process per poll.
+ * The key is the directory plus the mtimes of every file the plan reads
+ * (project file, ancestor overrides, user layer, and opencode's own config —
+ * the plan's default model comes from it), so editing config refreshes the row
+ * on the next pass without one process per poll.
  */
 let pipelineCache: { key: string; lines: string[]; value: string } | null = null
 
@@ -986,6 +987,11 @@ function pipelineStamp(directory: string, fs: any): string {
   const home = String(process.env.HOME ?? "")
   if (process.env.HARNESS_HOME) stamp(`${process.env.HARNESS_HOME}/harness.jsonc`)
   else if (home) stamp(`${home}/.harness/harness.jsonc`)
+  // With `models.model` empty the plan's model is opencode's own `model`, so
+  // that file moving must refresh the row too (user layer, then the project).
+  const xdg = String(process.env.XDG_CONFIG_HOME ?? "")
+  stamp(`${xdg || `${home}/.config`}/opencode/opencode.json`)
+  stamp(`${directory}/opencode.json`)
   let cur = directory.replace(/\/+$/, "") || "/"
   for (let i = 0; i < 40; i++) {
     stamp(`${cur}/.opencode/harness.jsonc`)

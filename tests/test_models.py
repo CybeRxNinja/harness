@@ -123,6 +123,35 @@ def test_route_takes_the_free_model_for_cheap_work(tmp_path, monkeypatch):
     assert rows["deep"]["health"] == "unverified"
 
 
+def test_route_runs_every_role_on_the_session_model(tmp_path, monkeypatch):
+    """The model opencode runs with is THE model; roles vary only the variant.
+
+    With `models.model` empty the router used to pick a different upstream per
+    role — one wave went out on five different models while the orchestrator
+    ran on a sixth. Workers must inherit the session model instead.
+    """
+    _home(tmp_path, monkeypatch)
+    (tmp_path / "cfg" / "opencode" / "opencode.json").write_text(
+        json.dumps({"model": "acme/session-1"}))
+    from harness import models as M
+    rows = {r["role"]: r for r in M.route(CFG)}
+    assert {r["model"] for r in rows.values()} == {"acme/session-1"}
+    assert rows["explore"]["variant"] == "low"
+    assert rows["deep"]["variant"] == "high"
+    assert "opencode.json" in rows["deep"]["note"]
+
+
+def test_models_model_wins_over_the_session_default(tmp_path, monkeypatch):
+    _home(tmp_path, monkeypatch)
+    (tmp_path / "cfg" / "opencode" / "opencode.json").write_text(
+        json.dumps({"model": "acme/session-1"}))
+    from harness import models as M
+    cfg = {**CFG, "models": {**CFG["models"], "model": "acme/owner-2"}}
+    rows = {r["role"]: r for r in M.route(cfg)}
+    assert {r["model"] for r in rows.values()} == {"acme/owner-2"}
+    assert "models.model" in rows["deep"]["note"]
+
+
 def test_verified_model_outranks_an_unverified_one(tmp_path, monkeypatch):
     _home(tmp_path, monkeypatch, {"freeco/tiny-free#low": _ok()})
     from harness import models as M

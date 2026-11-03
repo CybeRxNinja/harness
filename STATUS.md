@@ -32,14 +32,14 @@ sync+ingest on the first `context` hook per session and ingests before `models_r
 
 ## Model routing — one owner-chosen model, a reasoning variant per role
 
-`models.model` is the one `provider/model` the owner chose. `models.routes.<role>.variant`
+`models.model` is the one `provider/model` the owner chose; when it is empty the router uses the one the session already runs on (`HARNESS_MODEL`, else `opencode.json`'s `model`), so a worker never runs a different model than the orchestrator. `models.routes.<role>.variant`
 selects `low`/`medium`/`high`/`max` for that role, so `harness models route` returns the same
 model with a different reasoning depth per job (explore low, general/test medium, plan/review/
 security high, panel-lead max). An explicit `models.routes.<role>.model` still overrides the
 model, and `route()` no longer drops it through the tier envelope: the old bug silently
 unpinned a strong model pinned to a cheap role. A manual pin that fails its probe is returned
-with `health: "failed"` and its reason — never replaced. Leave `models.model` empty for the
-legacy tier router.
+with `health: "failed"` and its reason — never replaced. The legacy tier router picks per role
+only when no model is configured anywhere.
 
 ## Model council — variants of the owner's model, cross-checked
 
@@ -81,8 +81,9 @@ order, each stage's `enabled`/`workers`/`optional`/`note`, the `plan_when` trigg
 stage's `council` policy and `max_spawns`. A project can disable a stage, swap its workers,
 narrow the planning triggers or lower the budget; partial overrides deep-merge with the
 defaults, unknown stage ids/fields/triggers are refused, and the change takes effect on the next task without reinstalling the agents. The prompt keeps the defaults as a fallback for
-clients where the tool is unavailable. The document also carries the owner model
-(`models.model`, or `auto (tier router)`), so the sidebar Pipeline row reflects a model change;
+clients where the tool is unavailable. The document also carries the effective model and its
+source (`models.model`, `HARNESS_MODEL`, `opencode.json`, or `auto (tier router)`), so the
+sidebar Pipeline row reflects a model change;
 `harness pipeline --check` verifies every worker role resolves to an installed harness agent or
 an opencode builtin and exits 1 on a role that cannot spawn.
 

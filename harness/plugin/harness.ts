@@ -2840,8 +2840,9 @@ const HarnessPlugin = {
         add({
           name: "models_route",
           description:
-            "Which model#variant each worker role runs on: the owner-chosen `models.model` with each " +
-            "role's reasoning variant (or the legacy tier router when no model is set), free/paid, " +
+            "Which model#variant each worker role runs on: the one model the session runs on " +
+            "(`models.model`, else `opencode.json`'s model) with each role's reasoning variant — the " +
+            "legacy tier router only when no model is configured anywhere — free/paid, " +
             "whether the last probe actually answered (working / NOT WORKING / unchecked) and a " +
             "fallback. Call before every stage with the roles you are about to use — stale or " +
             "unknown pins are probed first with a real request — then pass the returned pin as the " +

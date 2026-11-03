@@ -13,10 +13,29 @@ import shutil
 import time
 from pathlib import Path
 
-from .paths import project_config_file, state_file
+from .paths import opencode_default_model, project_config_file, state_file
 from .pipeline import DEFAULT_PIPELINE, effective as _pipeline_plan
 
 USER_ONLY_KEYS = ("secrets", "token", "trusted_project_dirs", "mcp_env_allowlist", "security")
+
+
+def owner_model(cfg: dict) -> tuple[str, str]:
+    """The ONE model this session runs on, and where the choice came from.
+
+    `models.model` when set; otherwise the user's `HARNESS_MODEL`; otherwise
+    the `model` opencode itself runs with. Routing keeps that model for every
+    role and varies only the reasoning variant, so a worker is never silently
+    moved to a different model than the orchestrator. (`"", ""` means no
+    model exists anywhere and the legacy tier router applies.)
+    """
+    explicit = str(((cfg or {}).get("models") or {}).get("model") or "").strip()
+    if explicit:
+        return explicit, "models.model"
+    prof = str((cfg or {}).get("model_profile") or "").strip()
+    if "/" in prof:  # HARNESS_MODEL=provider/model
+        return prof, "HARNESS_MODEL"
+    default = opencode_default_model()
+    return (default, "opencode.json") if default else ("", "")
 
 # Every key here is read by code. Keys that nothing read (a per-agent `tools`
 # matrix, `tui.theme`/`side_width`, `mcp.max_servers`, `security.allow_remote_sec`
@@ -40,8 +59,10 @@ DEFAULT_CONFIG: dict = {
                "max_facts": 2000},
     "mcp": {"servers": {}},
     # Worker routing. `model` is the ONE model the owner chose; every role uses
-    # it and only the reasoning variant changes. Leave it empty for the legacy
-    # tier router (auto mode). A role may still override the model itself with
+    # it and only the reasoning variant changes. Empty means "the model this
+    # session already runs on" (opencode.json's `model`, or HARNESS_MODEL) —
+    # the legacy tier router applies only when no model is configured anywhere.
+    # A role may still override the model itself with
     # models.routes.<role>.model. Generated agent files carry NO `model:` by
     # default: the orchestrator passes `model: <pin>` on every task/subagent
     # dispatch, after a fresh models_route. `pin_agents: true` is the opt-in

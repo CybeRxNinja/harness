@@ -35,7 +35,7 @@ function you touch and fix it once where all callers route through.
 ## Spawn contract (hard rules)
 - Exactly one of `category` XOR `subagent_type` per spawn. Never both/neither.
 - `category` takes INTENT: quick|deep|ultrabrain|visual|writing|unspecified-low|unspecified-high (the `categories` config list; read by `intents()`, reported by `doctor.py`, validated by nothing). Never provider/model strings.
-- `subagent_type` in: harness-explore|harness-librarian|harness-plan-consultant|harness-plan-reviewer|harness-code-reviewer|harness-test-engineer|harness-security-auditor. Read-only ones never write. The owner chooses the model in `models.model`; every dispatch carries that model at the role's reasoning variant from `models_route` — never substitute another model.
+- `subagent_type` in: harness-explore|harness-librarian|harness-plan-consultant|harness-plan-reviewer|harness-code-reviewer|harness-test-engineer|harness-security-auditor. Read-only ones never write. The owner chooses one model (`models.model`, or the `model` in `opencode.json` when it is empty); every dispatch carries that model at the role's reasoning variant from `models_route` — never substitute another model.
 - `plan-consultant|plan-reviewer` only after `.opencode/harness/plans/*.md` touched this session and before `/execute` (an opencode slash command, not a harness one). Else refuse, self-review instead.
 - `max_depth=1`: workers cannot spawn. `max_parallel=2` (pool width): queue the rest.
 - Workers return SUMMARY+DIFF (<=4k). Full logs stay in `.opencode/harness/workers/<id>/`, not parent context.

@@ -10,9 +10,10 @@ Harness turns **stock opencode** into a harness-style agent: an orchestrator tha
 delegates, plans, and verifies — plus durable memory, evidence-gated lessons,
 risk-based permissions, a bundled skill library, and a native stats sidebar.
 One plugin directory, two entrypoints, **no fork, no relay, no custom binary,
-no API keys**: models always come from *your* opencode config. Pick one model
-(`models.model`) and harness runs every role on it at the right reasoning
-depth, or leave it empty for the legacy tier router.
+no API keys**: models always come from *your* opencode config. Harness runs
+every role on the one model the session runs on — `models.model`, or the `model`
+in `opencode.json` — at the right reasoning depth; the legacy tier router only
+runs when no model is configured at all.
 
 ```
 you ──> stock opencode ──> harness plugin (server.ts + tui.tsx)
@@ -79,7 +80,7 @@ opencode v2:
   no `opencode.json` merge and no model pins by default; the orchestrator passes
   the routed model+variant per dispatch and uses the built-in `general` as the
   writer/debugger.
-- **Structured routing** — `models_route` resolves the same chosen model at each
+- **Structured routing** — `models_route` resolves the session's one model at each
   role's reasoning variant (`low`/`medium`/`high`/`max`); `council` seats up to
   four of those variants, asks them the same question independently, and
   cross-checks the anonymized answers to a recorded verdict.

@@ -195,6 +195,11 @@ def test_the_row_is_wired_to_the_cli_document_and_cached_by_config_mtime():
     assert "\"pipeline\", \"--json\"" in tui
     assert "pipelineCache" in tui and "pipelineStamp(directory" in tui
     assert "st.mtimeMs" in tui
+    # the plan's model can come from opencode's own config, so that file is
+    # part of the stamp too: editing it must refresh the row, not leave a stale
+    # model on screen until the next config edit
+    assert "opencode/opencode.json" in tui
+    assert "`${directory}/opencode.json`" in tui
     # and the answer is what load() stores for the row
     assert "const plan = await pipelinePlan(directory)" in tui
     assert "data.pipeline = plan.lines" in tui

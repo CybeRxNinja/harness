@@ -58,7 +58,9 @@ with `council: auto`; `build` runs `general`; `verify` runs `test-engineer`
 with `code-reviewer` optional for a named risk; `report` is the orchestrator's
 final write-up.
 
-The document also carries `models.model` (`auto (tier router)` when empty): the
+The document also carries the effective model (`auto (tier router)` when none is
+configured) and its `model_source` (`models.model`, `HARNESS_MODEL` or
+`opencode.json`): the
 single model every worker role runs at its own reasoning variant. That keeps the
 plan complete for the agent and lets the sidebar row change when the owner
 changes only the model.
@@ -159,7 +161,12 @@ You choose the model; harness chooses only the reasoning depth. Set
 its own `variant` (`#low`, `#medium`, `#high`, `#max`). A role may still
 override the model with `models.routes.<role>.model`; an explicit pin is never
 dropped by a tier rule and is never silently replaced by a different model.
-Leave `models.model` empty for the legacy tier router.
+
+With `models.model` empty the model is the one the session already runs on:
+`HARNESS_MODEL` if set, otherwise the `model` key in `opencode.json`. So the
+orchestrator and its workers share one model, and only the reasoning depth
+varies per role. The legacy tier router picks per role only when no model is
+configured anywhere.
 
 ```jsonc
 {"models": {
@@ -176,7 +183,7 @@ Leave `models.model` empty for the legacy tier router.
 
 | key | default | meaning |
 | --- | --- | --- |
-| `model` | `""` | the one `provider/model` you chose; every role runs it at its variant. Empty = legacy tier router |
+| `model` | `""` | the one `provider/model` you chose; every role runs it at its variant. Empty = the model the session runs on (`HARNESS_MODEL`, else `opencode.json`), and the legacy tier router only when that is empty too |
 | `prefer_free` | `true` | auto mode: cheap work takes a free model first |
 | `pin_agents` | `false` | opt-in: subagent files get `model:` at install time (normally the orchestrator passes the pin per dispatch) |
 | `fallback_to_verified` | `true` | auto mode: a role whose tier has only failed probes is downgraded to a verified model, with a note saying so |

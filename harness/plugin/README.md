@@ -75,8 +75,9 @@ Agent definitions are installed as native `harness-*` Markdown files under
 `~/.config/opencode/agents/`, so the user's own `opencode.json` stays unchanged.
 At activation, the server plugin sets the runtime default agent
 (`ctx.agent.transform(editor => editor.default(...))`). Agent files carry no
-model pins by default: set `models.model` once and the orchestrator passes that
-same model at each role's reasoning variant on every dispatch.
+model pins by default: the orchestrator passes the session's one model —
+`models.model`, or the `model` in `opencode.json` — at each role's reasoning
+variant on every dispatch.
 
 ## Model council (`council`)
 
