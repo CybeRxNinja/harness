@@ -19,6 +19,50 @@ def test_config_layers(tmp_path, monkeypatch):
     except PermissionError:
         pass
 
+def test_plugin_is_scoped_to_opted_in_projects(tmp_path, monkeypatch):
+    """Default scope: only a project carrying harness config or state.
+
+    The plugin used to replace the default agent and register its tools in
+    EVERY opencode session; a directory nobody opted into must stay untouched,
+    and `plugin.scope` is the one knob that widens or closes it.
+    """
+    from harness import config
+    # HOME above the project, so the config chain stops there: the repo this
+    # test lives in is itself an opted-in project.
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home"))
+    proj = tmp_path / "home" / "proj"
+    proj.mkdir(parents=True)
+    assert config.plugin_active(proj, config.load_config(proj)[0])[0] is False
+
+    config.set_value(proj, "plugin.scope", "project", scope="project")
+    active, why = config.plugin_active(proj, config.load_config(proj)[0])
+    assert active and why == "project opt-in"
+
+    config.set_value(proj, "plugin.scope", "off", scope="project")
+    assert config.plugin_active(proj, config.load_config(proj)[0])[0] is False
+
+    # a state dir alone (harness has run here) is opt-in too
+    state = tmp_path / "home" / "state"
+    (state / ".opencode" / "harness").mkdir(parents=True)
+    assert config.plugin_active(state, config.load_config(state)[0])[0] is True
+
+    # user layer can widen it to every session
+    config.set_value(proj, "plugin.scope", "global", scope="user")
+    other = tmp_path / "home" / "other"
+    other.mkdir()
+    assert config.plugin_active(other, config.load_config(other)[0])[0] is True
+
+
+def test_plugin_enable_creates_the_project_opt_in(tmp_path, monkeypatch):
+    from harness.cli import main
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home"))
+    assert main(["plugin", "enable"]) == 0
+    data = json.loads((tmp_path / ".opencode" / "harness.jsonc").read_text())
+    assert data["plugin"]["scope"] == "project"
+
+
 def test_skill_discovery_does_not_create_state_dir(tmp_path, monkeypatch):
     # scan() only probes its candidate roots with .exists(); resolving a path
     # must not mkdir. state_dir() did, so merely LISTING skills left an

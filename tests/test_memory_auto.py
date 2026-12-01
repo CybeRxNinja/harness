@@ -51,6 +51,31 @@ def test_staging_queue_is_capped(con):
     assert newest[1] == "gist"
 
 
+def test_pending_prune_drops_expired_and_trims_lessons(con):
+    """The staging queue is bounded: old rows go, lessons trim, drafts stay."""
+    from harness import memory as M
+    old = int(time.time()) - 60 * 86400
+    con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES('lesson','stale','x','g',?)", (old,))
+    con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES('skill-create','draft','body','g',?)", (old,))
+    for i in range(5):
+        M.stage_lesson(con, "fresh", f"excerpt {i}", "gist")
+
+    out = M.prune_pending(con, retention_days=30, cap=3)
+    assert out["expired"] == 2, out
+    assert out["trimmed"] == 2, out
+    assert out["left"] == 3, out
+
+
+def test_a_staged_skill_draft_survives_the_lesson_cap(con):
+    """A draft waits for a human, not for more evidence: never auto-trimmed."""
+    from harness import memory as M
+    con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES('skill-create','draft','body','g',?)",
+                (int(time.time()),))
+    for i in range(M.PENDING_CAP + 2):
+        M.stage_lesson(con, "fresh", f"excerpt {i}", "gist")
+    assert con.execute("SELECT COUNT(*) FROM pending WHERE kind='skill-create'").fetchone()[0] == 1
+
+
 def test_recall_matches_any_term_of_a_real_question(con):
     from harness import memory as M
     M.save_fact(con, "the mailbox gets a delivered flag so inbox() does not repeat", "turn")

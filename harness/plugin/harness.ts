@@ -712,6 +712,42 @@ export function orderSkills(items: Rec[], ranked: Rec[]): Rec[] {
     : items
 }
 
+/**
+ * One identity per skill, with the `harness-` namespace stripped: the plugin
+ * registered a seed as `harness-<name>` and checked only for that exact id, so
+ * every skill the host already advertised from its own directory was listed
+ * twice (`ponytail` and `harness-ponytail`).
+ */
+export function skillKey(skill: Rec): string {
+  const id = String(skill?.id ?? "").trim().replace(/^harness-/, "")
+  return (id || String(skill?.name ?? "").trim()).toLowerCase()
+}
+
+/**
+ * One row per skill, host row first: the unprefixed `x` wins over
+ * `harness-x` even when the seed was listed first, so the id a model copies
+ * is the one the host itself resolves.
+ */
+export function dedupeSkills(items: Rec[]): Rec[] {
+  const out: Rec[] = []
+  const at = new Map<string, number>()
+  for (const s of items) {
+    const key = skillKey(s)
+    if (!key) {
+      out.push(s)
+      continue
+    }
+    const i = at.get(key)
+    if (i === undefined) {
+      at.set(key, out.length)
+      out.push(s)
+      continue
+    }
+    if (/^harness-/.test(String(out[i]?.id ?? "")) && !/^harness-/.test(String(s?.id ?? ""))) out[i] = s
+  }
+  return out
+}
+
 function matchSkills(items: Rec[], query: string, limit = 3, minScore = 2): Rec[] {
   const q = skillTerms(query)
   if (!q.size) return []
@@ -895,7 +931,7 @@ async function nudgeSkills(ctx: Rec, directory: string, sessionID: string, messa
     items = []
   }
   if (!items.length) items = await seedSkills(directory)
-  const line = skillNudgeLine(items, text)
+  const line = skillNudgeLine(dedupeSkills(items), text)
   if (!line) return
   event.system.push({ type: "text", text: line })
   // Same logging rule as every other hook here: a silent nudge would be
@@ -1855,15 +1891,12 @@ async function memoryConfig(projectDir: string): Promise<MemorySettings> {
   return value
 }
 
-async function readMemoryConfig(projectDir: string): Promise<MemorySettings> {
-  let enabled = true
-  let maxFacts = MEM_DEFAULT_MAX_FACTS
-  let capLines = MEM_DEFAULT_CAP_LINES
-  let workerTimeoutS = WORKER_TIMEOUT_DEFAULT_S
-  // Skill routing hint follows the same chain (nearest wins, fail-open).
-  let skillNudge = true
-  // Project candidates, farthest-first so the nearest wins — user file first
-  // as the base, mirroring load_config's defaults < user < ancestor… < nearest.
+/**
+ * Every config file the Python loader reads, base layer first: the user file
+ * then each ancestor's project file, farthest first, so the nearest wins.
+ * Shared by the memory settings and the plugin's project opt-in.
+ */
+async function configCandidates(projectDir: string): Promise<string[]> {
   const projectFiles: string[] = []
   try {
     const { resolve, dirname } = await import("node:path")
@@ -1878,11 +1911,60 @@ async function readMemoryConfig(projectDir: string): Promise<MemorySettings> {
   } catch {
     projectFiles.push(`${projectDir}/.opencode/harness.jsonc`)
   }
-  const candidates = [
+  return [
     `${process.env.HARNESS_HOME || `${process.env.HOME}/.harness`}/harness.jsonc`,
     ...projectFiles.reverse(),
   ]
-  for (const file of candidates) {
+}
+
+/**
+ * The plugin is inert in a project nobody opted into: replacing the default
+ * agent and registering extra tools in an unrelated opencode session is not a
+ * default. `project` means "only where `.opencode/harness.jsonc` or the
+ * `.opencode/harness/` state dir exists", `global` means everywhere, `off`
+ * means nowhere. Pure: tested under node.
+ */
+export function pluginActive(scope: unknown, hasProjectState: boolean): boolean {
+  const s = String(scope ?? "project").trim().toLowerCase()
+  if (s === "off") return false
+  if (s === "global") return true
+  return hasProjectState
+}
+
+/** Resolve `plugin.scope` for this project and whether it opted in. */
+async function pluginGate(directory: string): Promise<{ active: boolean; why: string }> {
+  const { existsSync } = await import("node:fs")
+  let scope = "project"
+  let optedIn = existsSync(`${directory}/.opencode/harness`)
+  for (const file of await configCandidates(directory)) {
+    let code = ""
+    try {
+      if (!(await Bun.file(file).exists())) continue
+      code = (await Bun.file(file).text())
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/(^|\s)\/\/.*$/gm, "$1")
+    } catch {
+      continue
+    }
+    if (file.includes("/.opencode/harness.jsonc")) optedIn = true
+    const blk = code.match(/"plugin"\s*:\s*\{([^}]*)\}/)?.[1] ?? ""
+    const found = blk.match(/"scope"\s*:\s*"(project|global|off)"/i)?.[1]
+    if (found) scope = found.toLowerCase()
+  }
+  const active = pluginActive(scope, optedIn)
+  return { active, why: `plugin.scope=${scope}, ${optedIn ? "project opted in" : "no project opt-in"}` }
+}
+
+async function readMemoryConfig(projectDir: string): Promise<MemorySettings> {
+  let enabled = true
+  let maxFacts = MEM_DEFAULT_MAX_FACTS
+  let capLines = MEM_DEFAULT_CAP_LINES
+  let workerTimeoutS = WORKER_TIMEOUT_DEFAULT_S
+  // Skill routing hint follows the same chain (nearest wins, fail-open).
+  let skillNudge = true
+  // Candidates, farthest-first so the nearest wins — user file first as the
+  // base, mirroring load_config's defaults < user < ancestor… < nearest.
+  for (const file of await configCandidates(projectDir)) {
     let raw = ""
     try {
       if (!(await Bun.file(file).exists())) continue
@@ -2172,8 +2254,11 @@ function memStageLesson(db: any, name: string, excerpt: string, gist: string): n
     // Bounded growth: rows that never reach a promotable bucket are never
     // consumed, so the table used to grow forever (731 rows in this project).
     try {
-      db.run("DELETE FROM pending WHERE id NOT IN "
-        + "(SELECT id FROM pending ORDER BY id DESC LIMIT ?)", MEM_PENDING_CAP)
+      // Same scope as prune_pending() in memory.py: lessons are the unbounded
+      // bucket; a staged skill draft waits for a human and is never trimmed.
+      db.run("DELETE FROM pending WHERE kind='lesson' AND id NOT IN "
+        + "(SELECT id FROM pending WHERE kind='lesson' ORDER BY id DESC LIMIT ?)",
+        MEM_PENDING_CAP)
     } catch {
       /* cap is best-effort; the excerpt itself is already staged */
     }
@@ -2758,6 +2843,15 @@ const HarnessPlugin = {
     const log = (m: string) => console.error(`[harness] ${m}`)
     const directory: string = ctx?.location?.directory || process.cwd()
 
+    // Scope first: in a project that never opted in, the plugin must not
+    // replace the default agent, seed skills, register tools or write state.
+    // `harness plugin enable` writes .opencode/harness.jsonc here.
+    const gate = await pluginGate(directory)
+    if (!gate.active) {
+      log(`inactive (${gate.why}); run \`harness plugin enable\` in ${directory}`)
+      return
+    }
+
     // Secret Broker: load user config, fail-open
     try {
       const secretCfg = await loadSecretsConfig()
@@ -2820,10 +2914,23 @@ const HarnessPlugin = {
       const seeds = await seedSkills(directory)
       if (seeds.length) {
         await ctx.skill.transform((editor: Rec) => {
-          const current = editor?.list?.()
-          const known = new Set((Array.isArray(current) ? current : []).map((s: Rec) => String(s?.id)))
+          const current = Array.isArray(editor?.list?.()) ? editor.list() : []
+          const known = new Set<string>()
+          const knownPaths = new Set<string>()
+          for (const s of current) {
+            const key = skillKey(s)
+            if (key) known.add(key)
+            const p = String(s?.path ?? "")
+            if (p) knownPaths.add(p)
+          }
           for (const s of seeds) {
-            if (known.has(s.id)) continue
+            const key = skillKey(s)
+            // Same skill, different spelling: the host advertises `ponytail`
+            // from its own directory while the seed is `harness-ponytail`, and
+            // registering it again listed every host skill twice. Matching the
+            // file itself catches a frontmatter name that differs from the id.
+            if ((key && known.has(key)) || knownPaths.has(String(s?.path ?? ""))) continue
+            if (key) known.add(key)
             try {
               editor.add(s)
             } catch (e) {
@@ -2876,6 +2983,9 @@ const HarnessPlugin = {
               items = []
             }
             if (!items.length) items = await seedSkills(directory)
+            // One entry per skill: a host-advertised skill and its harness seed
+            // were two rows with the same body and different ids.
+            items = dedupeSkills(items)
             const query = String(input?.query ?? "").trim()
             const ranked = query ? matchSkills(items, query) : []
             // matchSkills spreads each skill into a new object, so ranking by
@@ -2921,7 +3031,11 @@ const HarnessPlugin = {
               items = []
             }
             if (!items.length) items = await seedSkills(directory)
-            const skill = items.find((s: Rec) => String(s.id) === want || String(s.name) === want)
+            // Accept the host's id, the seed's `harness-<name>` id, or the
+            // frontmatter name: an id from an older listing must still load.
+            const wantKey = skillKey({ id: want })
+            const skill = items.find((s: Rec) => String(s.id) === want || String(s.name) === want ||
+              skillKey(s) === wantKey)
             if (!skill) return { content: `skill not found: ${want}` }
             const out = await readSkill(skill, input?.path ? String(input.path) : undefined)
             // Per-session usage: the sidebar shows what was actually loaded,

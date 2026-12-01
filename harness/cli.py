@@ -408,6 +408,21 @@ def cmd_memory(args) -> int:
                     else f"staged lesson {pid} ({n} evidence excerpt(s); "
                          f"2 promote it automatically)")
             print(note)
+    elif args.memory_action == "pending":
+        # `memory pending [list|prune]` — the staging queue used to grow
+        # without bound: un-promotable buckets are never consumed.
+        what = (args.query or "list").strip().lower()
+        if what == "prune":
+            out = M.prune_pending(con, args.days, args.keep)
+            print(f"pruned pending: {out['expired']} expired (> {args.days}d), "
+                  f"{out['trimmed']} over the {args.keep}-lesson cap; {out['left']} left")
+        elif what == "list":
+            for p in M.list_pending(con):
+                print(f"{p['id']} {p['kind']} {p['name']} — {p['gist']}")
+        else:
+            print(f"memory pending: unknown action {what!r} — use list|prune")
+            con.close()
+            return 2
     elif args.memory_action == "show":
         path = M.memory_file(root)
         print(path.read_text() if path.exists() else f"(no memory yet: {path})")
@@ -888,13 +903,27 @@ def cmd_plugin(args) -> int:
     elif args.plugin_action == "path":
         for spec in _plugin_files():
             print(spec)
+    elif args.plugin_action in ("enable", "disable"):
+        # The plugin is scoped per project: an opted-in project carries
+        # .opencode/harness.jsonc, and nothing else gets its default agent
+        # replaced or its tool list extended.
+        from .config import set_value
+        root = _root(args)
+        want = "project" if args.plugin_action == "enable" else "off"
+        print(set_value(root, "plugin.scope", want, scope="project"))
+        print(f"plugin {'enabled' if want == 'project' else 'disabled'} for {Path(root).resolve()}"
+              " — restart opencode to apply")
     elif args.plugin_action == "status":
         from .doctor import plugin_status
+        from .config import load_config, plugin_active
         msg, healthy = plugin_status()
+        active, why = plugin_active(_root(args), load_config(_root(args))[0])
         if getattr(args, "json", False):
-            print(json.dumps({"ok": healthy, "status": msg}, indent=2))
+            print(json.dumps({"ok": healthy, "status": msg,
+                              "active_here": active, "why": why}, indent=2))
         else:
             print(msg)
+            print(f"active in this project: {'yes' if active else 'no'} ({why})")
         return 0 if healthy else 1
     return 0
 
@@ -929,6 +958,18 @@ def cmd_tui(args) -> int:
         print(f"managed agents: {agents_dir()}/harness-*.md")
         print(f"harness plugin: {plug}")
         return 0
+    # Launching the TUI here IS this project's opt-in: the plugin is scoped per
+    # project. A user who set `plugin.scope` to off or global keeps that choice.
+    try:
+        from .config import load_config, plugin_active, plugin_scope, set_value
+        root = _root(args)
+        cfg, _ = load_config(root)
+        if plugin_scope(cfg) == "project" and not plugin_active(root, cfg)[0]:
+            set_value(root, "plugin.scope", "project", scope="project")
+            print(f"enabled the harness plugin for {root} (.opencode/harness.jsonc)")
+    except Exception as e:
+        print(f"harness: could not opt this project in ({e}) — "
+              "run `harness plugin enable` here", file=sys.stderr)
     binary = _find_opencode()
     if not binary:
         print("opencode binary not found. Install stock opencode, e.g.:")
@@ -1053,7 +1094,10 @@ def build_parser() -> argparse.ArgumentParser:
     k.add_argument("--search", default="", help="filter `skills sources`")
     k.set_defaults(fn=cmd_skills)
     m = sub.add_parser("memory")
-    m.add_argument("memory_action", choices=["search", "save", "refine", "show", "prune"])
+    m.add_argument("memory_action",
+                   choices=["search", "save", "refine", "show", "prune", "pending"])
+    m.add_argument("--keep", type=int, default=500,
+                   help="lesson rows `memory pending prune` keeps (default: 500)")
     m.add_argument("query", nargs="?", default="")
     m.add_argument("--text", default="")
     m.add_argument("--session", default="default")
@@ -1116,7 +1160,9 @@ def build_parser() -> argparse.ArgumentParser:
     ag.add_argument("--json", action="store_true")
     ag.set_defaults(fn=cmd_agents)
     pl = sub.add_parser("plugin", help="opencode plugin (stock opencode, no fork)")
-    pl.add_argument("plugin_action", choices=["install", "uninstall", "status", "path"])
+    pl.add_argument("plugin_action",
+                    choices=["install", "uninstall", "status", "path", "enable", "disable"],
+                    help="enable/disable opts THIS project in (plugin.scope=project|off)")
     pl.add_argument("--json", action="store_true")
     pl.add_argument("--from-release", default="",
                     help="install the plugin from a GitHub release instead of this checkout "

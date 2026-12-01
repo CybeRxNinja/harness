@@ -370,12 +370,42 @@ def stage_lesson(con, name: str, diff: str, gist: str) -> int:
     cur = con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES(?,?,?,?,?)",
                       ("lesson", name[:80], diff[:MAX_EVIDENCE_LEN], gist[:200], int(time.time())))
     try:
-        con.execute("DELETE FROM pending WHERE id NOT IN "
-                    "(SELECT id FROM pending ORDER BY id DESC LIMIT ?)", (PENDING_CAP,))
+        con.execute("DELETE FROM pending WHERE kind='lesson' AND id NOT IN "
+                    "(SELECT id FROM pending WHERE kind='lesson' ORDER BY id DESC LIMIT ?)",
+                    (PENDING_CAP,))
     except Exception:
         pass
     con.commit()
     return int(cur.lastrowid or 0)
+
+
+def prune_pending(con, retention_days: int = 30, cap: int = PENDING_CAP) -> dict:
+    """Drop staged rows nothing will promote: expired, then lessons over `cap`.
+
+    Two kinds of dead weight accumulate. An excerpt older than the retention
+    window is not going to gain the second piece of evidence that promotion
+    needs, and un-promotable buckets ("outcome", "verified") are never consumed
+    at all — that is what let this table reach 731 rows. Skill drafts are the
+    exception: they wait for a human, not for more evidence, so the cap trims
+    lessons only and an approval is never silently thrown away.
+    """
+    cutoff = int(time.time()) - max(0, int(retention_days)) * 86400
+    try:
+        expired = con.execute("DELETE FROM pending WHERE ts < ?", (cutoff,)).rowcount
+    except Exception:
+        expired = 0
+    trimmed = 0
+    if int(cap) > 0:
+        try:
+            trimmed = con.execute(
+                "DELETE FROM pending WHERE kind='lesson' AND id NOT IN "
+                "(SELECT id FROM pending WHERE kind='lesson' ORDER BY id DESC LIMIT ?)",
+                (int(cap),)).rowcount
+        except Exception:
+            trimmed = 0
+    con.commit()
+    left = con.execute("SELECT COUNT(*) FROM pending").fetchone()[0]
+    return {"expired": int(expired or 0), "trimmed": int(trimmed or 0), "left": int(left)}
 
 
 def list_pending(con) -> list[dict]:

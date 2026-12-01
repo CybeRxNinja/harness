@@ -14,6 +14,22 @@ opencode                                                     # stock opencode; t
 
 (From a checkout instead: `pip install -e .` then plain `harness plugin install`.)
 
+**Scope: the plugin is per project.** Installing it does not activate it
+everywhere. It is inert unless the session's project opted in — a
+`.opencode/harness.jsonc` in that project (or an ancestor up to `$HOME`), or the
+`.opencode/harness/` state dir a harness command already created. In any other
+directory opencode keeps its own default agent, tool list and skills.
+
+```bash
+harness plugin enable     # opt THIS project in (.opencode/harness.jsonc)
+harness plugin disable    # plugin.scope=off for this project
+harness plugin status     # installed? active here? (and why)
+harness tui               # launching it here opts the project in
+```
+
+`plugin.scope` in the config layers widens or closes it: `project` (default),
+`global` (every session), `off` (nowhere).
+
 `harness plugin status [--json]` compares the installed bytes with this build
 and exits non-zero when the plugin is missing or stale; `harness plugin
 uninstall` removes the plugin and the generated `harness-*` agent files, so
@@ -43,7 +59,10 @@ All five are registered through the v2 plugin context from `setup(ctx)`:
 
 1. **Skill seeding** — `ctx.skill.transform` registers the bundled skills
    (`harness/data/skills/<category>/<name>/SKILL.md`) into opencode's skill store
-   so they're loadable by id without editing `opencode.json`.
+   so they're loadable by id without editing `opencode.json`. A skill the host
+   already advertises (its own `skills/` directory, or an imported pack) is left
+   alone and never registered a second time under a `harness-` id; `skills_list`
+   lists one row per skill.
 2. **Native tools** — `ctx.tool.transform` adds
    `skills_list`/`skill_view`/`memory_recall`, `models_status`, `pipeline`,
    `risk_check`,

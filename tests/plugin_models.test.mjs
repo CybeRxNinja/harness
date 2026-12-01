@@ -2,7 +2,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
 const { modelsStatusLines, autosyncGate, recallSignature, recallAlreadyCovered,
-  recallNormalize, recallInSession, orderSkills } = await import(
+  recallNormalize, recallInSession, orderSkills, skillKey, dedupeSkills,
+  pluginActive } = await import(
   "../harness/plugin/harness.ts"
 );
 
@@ -104,6 +105,37 @@ describe("skills_list ordering", () => {
   it("keeps the original list when nothing ranked", () => {
     const items = [{ id: "a" }, { id: "b" }];
     assert.equal(orderSkills(items, []), items);
+  });
+});
+
+describe("plugin scope", () => {
+  it("is inert unless the project opted in", () => {
+    assert.equal(pluginActive("project", false), false);
+    assert.equal(pluginActive("project", true), true);
+    assert.equal(pluginActive(undefined, false), false);
+    assert.equal(pluginActive("global", false), true);
+    assert.equal(pluginActive("OFF", true), false);
+  });
+});
+
+describe("skill identity", () => {
+  it("folds the harness namespace and case", () => {
+    assert.equal(skillKey({ id: "harness-Ponytail" }), "ponytail");
+    assert.equal(skillKey({ id: "ponytail" }), "ponytail");
+    assert.equal(skillKey({ name: "OpenCode" }), "opencode");
+  });
+
+  it("keeps the host's own row for a skill listed twice", () => {
+    const seed = { id: "harness-ponytail", name: "ponytail" };
+    const host = { id: "ponytail", name: "ponytail" };
+    assert.deepEqual(dedupeSkills([seed, host]), [host]);
+    assert.deepEqual(dedupeSkills([host, seed]), [host]);
+  });
+
+  it("leaves distinct skills alone", () => {
+    const a = { id: "a" };
+    const b = { id: "harness-b" };
+    assert.deepEqual(dedupeSkills([a, b]), [a, b]);
   });
 });
 

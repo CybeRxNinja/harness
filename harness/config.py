@@ -71,6 +71,12 @@ DEFAULT_CONFIG: dict = {
     "memory": {"enabled": True, "cap_lines": 200, "retention_days": 30,
                "max_facts": 2000},
     "mcp": {"servers": {}},
+    # Where the opencode plugin may act. "project" (default) activates only in a
+    # project that opted in (a `.opencode/harness.jsonc`, or the `.opencode/harness/`
+    # state dir a harness command creates); "global" keeps it on in every
+    # session; "off" never activates. Without this the plugin replaced the
+    # default agent and registered its tools in unrelated opencode projects.
+    "plugin": {"scope": "project"},
     # The ONE model every agent inherits. Empty means "the model this session
     # already runs on" (opencode.json's `model`, or HARNESS_MODEL). There is no
     # per-role routing and no model pinning: agent files carry no `model:` and
@@ -101,7 +107,7 @@ DEFAULT_CONFIG: dict = {
 # NOTE: there is intentionally no "router" section (retired) and no model
 # chains: every agent inherits the user's configured opencode default model.
 MUTABLE_TOP = {"model_profile", "budgets", "categories", "skills", "memory",
-               "mcp", "compress", "models", "pipeline"}
+               "mcp", "compress", "models", "pipeline", "plugin"}
 
 # The intent list, with the legacy dict shape (categories.<name>.{reasoning,
 # max_turns}) still accepted so an existing harness.jsonc keeps loading.
@@ -181,6 +187,54 @@ def load_config(project_dir: str | Path = ".") -> tuple[dict, dict]:
         for key in REMOVED_MODEL_KEYS:
             models.pop(key, None)
     return cfg, info
+
+
+def plugin_scope(cfg: dict) -> str:
+    """`plugin.scope` normalized to project|global|off (default: project)."""
+    raw = str(((cfg or {}).get("plugin") or {}).get("scope") or "project").strip().lower()
+    return raw if raw in ("project", "global", "off") else "project"
+
+
+def project_config_files(project_dir: str | Path) -> list[Path]:
+    """Every `.opencode/harness.jsonc` from the project up to $HOME, farthest first."""
+    proj = Path(project_dir).resolve()
+    home = Path.home()
+    chain: list[Path] = []
+    cur = proj
+    while True:
+        cand = project_config_file(cur)
+        if cand.exists():
+            chain.append(cand)
+        if cur == home or cur == cur.parent or cur == Path("/"):
+            break
+        cur = cur.parent
+    return list(reversed(chain))
+
+
+def project_opted_in(project_dir: str | Path) -> bool:
+    """True when this project carries harness config or state.
+
+    The plugin parses the same two signals in TS (`pluginGate`): a project
+    config file, or the state dir an earlier harness command created. Nothing
+    else — a directory nobody opted into must keep its own default agent and
+    tool list.
+    """
+    root = Path(project_dir).resolve()
+    if project_config_files(root):
+        return True
+    return (root / ".opencode" / "harness").is_dir()
+
+
+def plugin_active(project_dir: str | Path, cfg: dict) -> tuple[bool, str]:
+    """(active?, why) for the plugin in `project_dir` under this config."""
+    scope = plugin_scope(cfg)
+    if scope == "off":
+        return False, "plugin.scope=off"
+    if scope == "global":
+        return True, "plugin.scope=global"
+    if project_opted_in(project_dir):
+        return True, "project opt-in"
+    return False, "not an opted-in project (run `harness plugin enable` here)"
 
 
 def _check_mutable(path: str) -> None:

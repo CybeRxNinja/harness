@@ -21,6 +21,7 @@ those are marked **accepted, not enforced**. The full surface:
 | `memory.enabled` / `cap_lines` / `max_facts` / `retention_days` | what is remembered and for how long |
 | `mcp.servers` | **accepted, not enforced** — MCP servers come from opencode's own config, so no `mcp.*` block is needed (see `docs/mcp.md`) |
 | `pipeline` | the per-project stage plan read by the orchestrator at task start: stages, workers, planning triggers, spawn budget (see below) |
+| `plugin.scope` | `project` (default: only opted-in projects), `global` (every opencode session) or `off`; `harness plugin enable/disable` writes the project layer |
 | `security.shell_allowlist` | **accepted, not enforced** — the generated permission map comes from `risk.bash_permission_map()` (`harness/risk.py:346`), which never sees the allowlist |
 
 `categories` is a **list** (the legacy `{"quick": {"reasoning": …}}` dict still loads, its keys are

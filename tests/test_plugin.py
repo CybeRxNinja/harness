@@ -147,7 +147,7 @@ console.log(
 # real .opencode/harness/sessions.db (facts) and a virtual builtin skill, then
 # prints what each feature did.
 FEATURES = r"""
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs"
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { Database } from "bun:sqlite"
 
@@ -168,6 +168,10 @@ const scratchDirs: string[] = []
 const fixture = (prefix: string): string => {
   const d = mkdtempSync(join(SCRATCH, prefix))
   scratchDirs.push(d)
+  // Opted-in project: the plugin is inert without `.opencode/harness.jsonc`
+  // (or the state dir), and these fixtures exercise the active path.
+  mkdirSync(join(d, ".opencode"), { recursive: true })
+  writeFileSync(join(d, ".opencode", "harness.jsonc"), "{}\n")
   return d
 }
 
@@ -262,6 +266,39 @@ out.seedCount = s.skills.filter((x: any) => String(x.id).startsWith("harness-"))
 const before = s.skills.length
 await plug.setup(s.ctx)
 out.seedIdempotent = s.skills.length === before && s.skills.length === out.seedCount + 1
+
+// A skill the host already advertises from its own directory must not be
+// registered again under the harness- namespace: that duplicate was the second
+// row skills_list showed for every host skill (`ponytail` + `harness-ponytail`).
+{
+  const host = makeCtx(fixture("harness-plugin-host-"))
+  const arr: any[] = [BUILTIN, {
+    id: "ponytail", name: "ponytail", description: "host copy of ponytail",
+    path: "builtin/ponytail/SKILL.md", content: "HOST COPY",
+  }]
+  host.ctx.skill = {
+    list: async () => arr,
+    transform: async (cb: any) => { await cb({ list: () => arr, add: (x: any) => arr.push(x) }) },
+  }
+  await plug.setup(host.ctx)
+  out.hostSeedDupes = arr.filter((x: any) => x.id === "harness-ponytail").length
+  const ht: any = Object.fromEntries(host.tools.map((t: any) => [t.name, t]))
+  out.hostList = String((await ht.skills_list.execute({}, {})).content)
+}
+
+// The same skill under two ids is listed once, and the host's own id wins.
+{
+  const dup = makeCtx(dir, async () => [
+    { id: "harness-ponytail", name: "ponytail", description: "seed copy", path: "seed/ponytail/SKILL.md", content: "" },
+    { id: "ponytail", name: "ponytail", description: "host copy", path: "host/ponytail/SKILL.md", content: "" },
+  ])
+  await plug.setup(dup.ctx)
+  const dt: any = Object.fromEntries(dup.tools.map((t: any) => [t.name, t]))
+  const listed = String((await dt.skills_list.execute({}, {})).content)
+  out.dedupeRows = listed.split("\n").filter((l: string) => l.includes("ponytail")).length
+  out.dedupeHarnessId = /harness-ponytail/.test(listed)
+  out.dedupeFirst = listed.split("\n")[0]
+}
 
 out.listed = await call("skills_list")
 out.firstLine = out.listed.split("\n")[0]
@@ -467,6 +504,27 @@ const setupOk = async (ctx: any): Promise<boolean> => {
   const ev3: any = { sessionID: "ses_drift", system: [] }
   await d3.hooks["session:compaction"](ev3)
   out.degradeSchemaDriftBrief = ev3.system.length
+}
+
+// A directory nobody opted into: setup registers no tools, seeds no skills —
+// the plugin must not touch an unrelated opencode project. HOME is pinned at
+// the scratch root here so an ancestor harness project (the repo itself, once
+// enabled) cannot opt this fixture in through the config chain.
+{
+  const prevHome = process.env.HOME
+  const off = mkdtempSync(join(SCRATCH, "harness-plugin-off-"))
+  scratchDirs.push(off)
+  process.env.HOME = SCRATCH
+  try {
+    const o = makeCtx(off)
+    const ret = await plug.setup(o.ctx)
+    out.offTools = o.tools.length
+    out.offSeeds = o.skills.filter((x: any) => String(x.id).startsWith("harness-")).length
+    out.offHooks = Object.keys(o.hooks).length
+    out.offReturnedNull = ret === undefined
+  } finally {
+    process.env.HOME = prevHome
+  }
 }
 
 // reaper: remove every fixture dir created above (project-local by
@@ -1387,6 +1445,17 @@ def test_plugin_features(tmp_path):
     # seeding registers every bundled skill once, and reload does not duplicate
     assert out["seedCount"] >= 11, out["seedCount"]
     assert out["seedIdempotent"], (out["seedCount"], out["seedIdempotent"])
+    # ...and it never re-registers a skill the host already advertises
+    assert out["hostSeedDupes"] == 0, out["hostSeedDupes"]
+    assert "\n- harness-ponytail:" not in "\n" + out["hostList"], out["hostList"][:300]
+    # two ids for one skill are one row, under the host's id
+    assert out["dedupeRows"] == 1, out["dedupeFirst"]
+    assert out["dedupeHarnessId"] is False, out["dedupeFirst"]
+    # a project that never opted in keeps its own default agent and tool list
+    assert out["offTools"] == 0, out["offTools"]
+    assert out["offSeeds"] == 0, out["offSeeds"]
+    assert out["offHooks"] == 0, out["offHooks"]
+    assert out["offReturnedNull"] is True
 
     # skills_list: word-boundary descriptions, count, builtin + seeds
     assert out["firstLine"].startswith("- opencode: Built in."), out["firstLine"]
@@ -2130,7 +2199,10 @@ def test_todowrite_mirror_runs_against_opencodes_own_schema(tmp_path):
     script.write_text(MIRROR)
     # HOME pointed at tmp: setup must not reach the developer's real fact DB
     env = {**os.environ, "HOME": str(tmp_path)}
-    r = subprocess.run([BUN, "run", str(script), _plugin_files()[0], str(tmp_path / "proj")],
+    proj = tmp_path / "proj"
+    (proj / ".opencode").mkdir(parents=True)
+    (proj / ".opencode" / "harness.jsonc").write_text("{}\n")
+    r = subprocess.run([BUN, "run", str(script), _plugin_files()[0], str(proj)],
                        capture_output=True, text=True, timeout=60, cwd=str(REPO_ROOT), env=env)
     assert r.returncode == 0, r.stderr[-2000:]
     assert "mirror OK" in r.stdout
@@ -2645,7 +2717,8 @@ def test_plugin_history_dedupe_is_epoch_aware(tmp_path):
     script = tmp_path / "epoch.ts"
     script.write_text(EPOCH)
     env = {**os.environ, "HOME": str(tmp_path)}
-    (tmp_path / "probe").mkdir()
+    (tmp_path / "probe" / ".opencode").mkdir(parents=True)
+    (tmp_path / "probe" / ".opencode" / "harness.jsonc").write_text("{}\n")
     r = subprocess.run([BUN, "run", str(script), _srv_path(), str(tmp_path / "probe")],
                        capture_output=True, text=True, timeout=180, cwd=str(REPO_ROOT), env=env)
     assert r.returncode == 0, r.stderr[-2000:]

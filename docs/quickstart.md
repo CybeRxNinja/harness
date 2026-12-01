@@ -18,8 +18,12 @@
    model, plugin layout, memory, workers, and the permission policy.
 6. `harness skills list` / `harness memory search <query>` — the kept operators
    read the same store the plugin writes.
-7. `harness tui` — ensures native harness-* agents + plugin, then launches
-   stock opencode. Each directory gets its own `.opencode/harness/` state.
+7. `harness tui` — ensures native harness-* agents + plugin, opts this project
+   in (`.opencode/harness.jsonc`), then launches stock opencode. Each directory
+   gets its own `.opencode/harness/` state. The plugin is inert in a project
+   nobody opted into, so a plain `opencode` elsewhere is untouched; activate one
+   later with `harness plugin enable` (`harness plugin status` says whether and
+   why it is active).
 
 Key files: `AGENTS.md` (persona + build ladder + rules, highest precedence),
 `.opencode/harness/MEMORY.md` (auto-promoted lessons, per-project state),
