@@ -114,6 +114,22 @@ def test_doctor_reports_an_installed_plugin_as_ok(tmp_path, monkeypatch):
     assert "STALE" not in out["checks"]["plugin"]
 
 
+def test_doctor_reports_where_the_plugin_acts(tmp_path, monkeypatch):
+    """Installed-but-quiet is a normal state and must be visible, not guessed."""
+    from harness.doctor import run
+    # HOME above the project, so the config chain stops before this repo —
+    # which is itself an opted-in project once `harness init` has run here.
+    monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = tmp_path / "home" / "proj"
+    root.mkdir(parents=True)
+    assert "inactive in this project" in run(root)["checks"]["plugin_scope"]
+    (root / ".opencode").mkdir()
+    (root / ".opencode" / "harness.jsonc").write_text("{}\n")
+    line = run(root)["checks"]["plugin_scope"]
+    assert "active in this project" in line and "project opt-in" in line, line
+
+
 def test_doctor_catches_a_default_model_the_gateways_do_not_serve(tmp_path, monkeypatch):
     """A configured default that is not in the synced list cannot start a
     session (the machine shipped with gpt-6.1-terra -> HTTP 400). Doctor must

@@ -1,6 +1,6 @@
 [![ci](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml)
 [![release](https://github.com/CybeRxNinja/harness/actions/workflows/release.yml/badge.svg)](https://github.com/CybeRxNinja/harness/releases)
-[![tests](https://img.shields.io/badge/tests-385%20passing-brightgreen)](.github/workflows/ci.yml)
+[![tests](https://img.shields.io/badge/tests-387%20passing-brightgreen)](.github/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![release](https://img.shields.io/github/v/tag/CybeRxNinja/harness?filter=plugin-v*&label=plugin)](https://github.com/CybeRxNinja/harness/releases/latest)
 
@@ -42,7 +42,7 @@ and re-runnable locally (the former live smoke is removed):
 | worker rows reach a terminal state | `tests/test_rlm.py`: `is_terminal` / `worker_timeout` readers behind `harness doctor` (live routing is opencode's native `subagent` tool) |
 | entrypoints never break a boot | `tests/test_plugin.py` transpiles both files with `Bun.Transpiler`; bad `setup()` returns are pinned by tests |
 | the model's plan lands in the harness todo space | verified on a real server: `opencode run "…call todowrite…"` → rows landed in `<project>/.opencode/harness/sessions.db` under the run's session id, painted by the panel off a real pty capture |
-| 385 tests pass (7 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` |
+| 387 tests pass (7 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` |
 | the bun-gated half runs too | with `bun` on PATH the suite runs the plugin's real activation/feature matrix (55 in `tests/test_plugin.py`) instead of skipping it; without bun those 7 skip, nothing fails |
 
 Latest release: **[`plugin-v0.17`](https://github.com/CybeRxNinja/harness/releases/tag/plugin-v0.17)**

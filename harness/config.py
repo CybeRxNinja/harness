@@ -234,7 +234,7 @@ def plugin_active(project_dir: str | Path, cfg: dict) -> tuple[bool, str]:
         return True, "plugin.scope=global"
     if project_opted_in(project_dir):
         return True, "project opt-in"
-    return False, "not an opted-in project (run `harness plugin enable` here)"
+    return False, "no project opt-in — run `harness plugin enable` here"
 
 
 def _check_mutable(path: str) -> None:

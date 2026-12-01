@@ -195,6 +195,13 @@ def run(root: Path, verbose: bool = False) -> dict:
     c["plugin"] = status
     if not healthy:
         out["ok"] = False
+    # Scoping is a choice, not a fault: report whether the plugin actually acts
+    # HERE, so "installed but quiet in this project" is visible instead of
+    # looking like a broken plugin.
+    from .config import plugin_active, plugin_scope
+    active, why = plugin_active(root, cfg)
+    c["plugin_scope"] = (f"{'active' if active else 'inactive'} in this project "
+                         f"({why}; plugin.scope={plugin_scope(cfg)})")
     agents_msg, agents_ok = agents_status(root)
     c["agents"] = agents_msg
     if not agents_ok:

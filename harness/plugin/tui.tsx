@@ -1241,6 +1241,66 @@ const HarnessTui = {
       }
     }
     /**
+     * Scope: the panel and the footer chip exist only in a project that opted
+     * in, the same rule server.ts applies — a `.opencode/harness.jsonc` in the
+     * chain, or the `.opencode/harness/` state dir. setup() is synchronous, so
+     * the answer lands a tick later; until it does, and forever in a project
+     * nobody opted into, every slot renders nothing and no load runs.
+     */
+    let optedIn = false
+    void (async () => {
+      try {
+        const fs = await import("node:fs")
+        const { resolve, dirname } = await import("node:path")
+        const home = String(process.env.HOME ?? "")
+        const scopeIn = (file: string): string => {
+          try {
+            const code = String(fs.readFileSync(file, "utf8"))
+              .replace(/\/\*[\s\S]*?\*\//g, "")
+              .replace(/(^|\s)\/\/.*$/gm, "$1")
+            const blk = code.match(/"plugin"\s*:\s*\{([^}]*)\}/)?.[1] ?? ""
+            return blk.match(/"scope"\s*:\s*"(project|global|off)"/i)?.[1]?.toLowerCase() ?? ""
+          } catch {
+            return ""
+          }
+        }
+        const userFile = `${process.env.HARNESS_HOME || `${home}/.harness`}/harness.jsonc`
+        let scope = "project"
+        let on = false
+        try {
+          if (fs.existsSync(userFile)) scope = scopeIn(userFile) || scope
+        } catch { /* unreadable user layer: keep the default */ }
+        const start = resolve(projectDir())
+        const files: string[] = []
+        try {
+          on = fs.existsSync(`${start}/.opencode/harness`)
+        } catch { /* no state dir */ }
+        let cur = start
+        for (;;) {
+          const file = `${cur}/.opencode/harness.jsonc`
+          try {
+            if (fs.existsSync(file)) {
+              on = true
+              files.push(file)
+            }
+          } catch { /* unreadable ancestor: skip */ }
+          const parent = dirname(cur)
+          if ((home && cur === home) || parent === cur || cur === "/") break
+          cur = parent
+        }
+        for (const file of files.reverse()) scope = scopeIn(file) || scope
+        optedIn = scope === "global" || (scope !== "off" && on)
+        if (optedIn) {
+          await load(true)
+          repaint()
+        } else {
+          log(`TUI inactive (plugin.scope=${scope}, no project opt-in) — \`harness init\` here`)
+        }
+      } catch {
+        /* no opt-in detected: stay quiet */
+      }
+    })()
+    /**
      * Open the folder where this section can be extended by hand. Skills open
      * the HOST's project dir (`.opencode/skills`): opencode discovers it on
      * its own and advertises every skill there, which is also where
@@ -1747,6 +1807,8 @@ const HarnessTui = {
      * another pass was in flight is retried on the next tick, never swallowed.
      */
     const load = async (full = false, opts: Rec = {}): Promise<boolean> => {
+      // Nothing is read in a project that did not opt in (see the scope gate).
+      if (!optedIn) return false
       // A `full` request must never be dropped on the floor: the session id
       // arrives with the first slot render, i.e. while the setup-time load is
       // usually still in flight, and losing that one left the panel showing a
@@ -2494,6 +2556,7 @@ const HarnessTui = {
       ctx.ui.slot({
         append: "sidebar.content",
         render: (props: Rec) => {
+          if (!optedIn) return null
           rendered(props)
           try {
             // Every closure below starts with a tracked read (view.rev) — see
@@ -3096,7 +3159,7 @@ const HarnessTui = {
       const openCount = () => (Array.isArray(view.open) ? view.open.length : 0)
       ctx.ui.slot({
         append: "sidebar.footer",
-        render: () => (
+        render: () => !optedIn ? null : (
           // Calm when collapsed, stronger once rows are open — colour only.
           <text fg={openCount() ? th.base : th.muted} wrapMode="none" truncate>
             {`harness · live${openCount() ? ` · ${openCount()} expanded` : " · click a row"}`}
@@ -3151,6 +3214,9 @@ const HarnessTui = {
       ctx.ui.slot({
         append: "home.footer.status",
         render: (props: Rec) => {
+          // No chip in a project that did not opt in: opencode's own footer
+          // stays exactly as shipped.
+          if (!optedIn) return null
           rendered(props)
           return (
             // flexShrink 1 + minWidth 0 are the whole point: opencode's own

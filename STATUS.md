@@ -1,6 +1,6 @@
 # Harness — status
 
-`HARNESS_MOCK=1 python -m pytest -q` → **385 passed** (7 skip without `bun` on PATH);
+`HARNESS_MOCK=1 python -m pytest -q` → **387 passed** (7 skip without `bun` on PATH);
 `node --test tests/*.test.mjs` → **49 passed**.
 The headless CLI path was retired (9 modules + 4 commands deleted; live features run in the
 plugin) — history lives in `git log`; this file is current state only.
@@ -270,7 +270,7 @@ a worker with an unknown kind (the headless spawn path has since been retired).
 ## Verify
 
 ```bash
-HARNESS_MOCK=1 python -m pytest -q          # 385 passed (7 skip without bun)
+HARNESS_MOCK=1 python -m pytest -q          # 387 passed (7 skip without bun)
 sqlite3 .opencode/harness/sessions.db "select session,status,text from todos order by id desc limit 5"
 python -m harness doctor --verbose          # plugin, memory, workers, permission policy
 python -m harness memory show               # current MEMORY.md

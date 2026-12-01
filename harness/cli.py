@@ -569,6 +569,42 @@ def cmd_usage(args) -> int:
     return 0
 
 
+def cmd_init(args) -> int:
+    """Opt THIS project into the plugin and install missing seed skills.
+
+    `harness setup` is the install-wide half (seeds, model check); this is the
+    per-project half, and it is the one command a fresh checkout needs. Both
+    steps are idempotent, and a `plugin.scope` of `off`/`global` is left as the
+    user chose it instead of being silently rewritten.
+    """
+    from .config import load_config, plugin_active, plugin_scope, set_value
+    from .paths import project_config_file
+    from .skills import ensure_seed_skills
+    root = _root(args)
+    cfg, _ = load_config(root)
+    scope = plugin_scope(cfg)
+    if plugin_active(root, cfg)[0]:
+        print(f"plugin already active in {root}")
+    elif scope != "project":
+        print(f"plugin.scope={scope} — left as configured "
+              "(`harness config set plugin.scope project` to opt in)")
+    else:
+        print(set_value(root, "plugin.scope", "project", scope="project"))
+        print(f"plugin enabled for {root} ({project_config_file(root)})")
+    seeded = ensure_seed_skills()
+    if len(seeded) == 0:
+        print("seed skills: source missing from this install", file=sys.stderr)
+    else:
+        if seeded.new:
+            tail = f", +{len(seeded.new) - 5} more" if len(seeded.new) > 5 else ""
+            print(f"seed skills: {len(seeded.new)} new "
+                  f"({', '.join(seeded.new[:5])}{tail}, {len(seeded)} total)")
+        else:
+            print(f"seed skills: 0 new ({len(seeded)} already present)")
+    print("restart opencode if it is already running")
+    return 0
+
+
 def cmd_setup(args) -> int:
     from .skills import ensure_seed_skills
     from . import models as backend
@@ -1142,6 +1178,8 @@ def build_parser() -> argparse.ArgumentParser:
     us.add_argument("--quiet", action="store_true")
     us.add_argument("--json", action="store_true")
     us.set_defaults(fn=cmd_usage)
+    it = sub.add_parser("init", help="opt THIS project into the plugin + seed skills")
+    it.set_defaults(fn=cmd_init)
     su = sub.add_parser("setup", help="install seed skills, check the model backend")
     su.add_argument("--update-skills", action="store_true",
                     help="overwrite installed seed skills with the packaged "
@@ -1179,7 +1217,7 @@ def main(argv=None) -> int:
               f"from your opencode config (`harness doctor` to verify).", file=sys.stderr)
         return 2
     if argv and not argv[0].startswith("-") and argv[0] not in (
-            "doctor", "config", "pipeline", "skills", "memory", "setup",
+            "doctor", "config", "pipeline", "skills", "memory", "setup", "init",
             "tui", "plugin", "agents", "risk", "models", "usage", "secret", "mcp"):
         print(f"harness: unknown command {argv[0]!r} (retired headless commands: "
               f"chat, plan, checkpoint — live sessions run in opencode)",

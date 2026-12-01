@@ -479,9 +479,12 @@ def test_tui_load_reports_whether_a_pass_ran_and_then_commits_the_signature():
     import re
 
     verdicts = re.findall(r"return (?:true|false)", body)
-    assert verdicts == ["return false", "return true"], (
-        f"exactly two verdicts, in order: {verdicts}"
+    assert verdicts == ["return false", "return false", "return true"], (
+        f"the scope gate, the queued guard, then the accepting end: {verdicts}"
     )
+    # The scope gate answers before the mutex: a project that did not opt in
+    # must not even queue a read.
+    assert body.index("if (!optedIn) return false") < body.index("if (loading)")
     # the fast path's local-only knobs
     assert "if (opts.db !== false) {" in body, "a still-quiet DB skips the SQLite open"
     assert "if (opts.sync !== false) {" in body, "store syncs belong to the net pass"

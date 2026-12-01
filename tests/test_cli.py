@@ -501,3 +501,24 @@ def test_plugin_status_is_machine_readable(env, capsys):
     assert cli(env, "plugin", "status", "--json") == 1
     data = json.loads(capsys.readouterr().out)
     assert data["ok"] is False and "plugin install" in data["status"]
+    assert "active_here" in data and "why" in data, "scope is reported per project"
+
+
+def test_init_opts_the_project_in_and_seeds_skills(env, capsys, monkeypatch):
+    """One command for a fresh checkout: opt in here + install missing seeds."""
+    home = env / "home"
+    proj = home / "proj"
+    proj.mkdir(parents=True)
+    # HOME above the project stops the config chain before this repo (which is
+    # itself opted in), so init is judged on this project alone.
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(proj)
+
+    assert cli(env, "init") == 0
+    cfg = json.loads((proj / ".opencode" / "harness.jsonc").read_text())
+    assert cfg["plugin"]["scope"] == "project"
+    assert list((home / "skills").rglob("SKILL.md")), "seed skills must be installed"
+    assert "seed skills" in capsys.readouterr().out
+
+    assert cli(env, "init") == 0
+    assert "already active" in capsys.readouterr().out
