@@ -504,8 +504,8 @@ def test_plugin_status_is_machine_readable(env, capsys):
     assert "active_here" in data and "why" in data, "scope is reported per project"
 
 
-def test_init_opts_the_project_in_and_seeds_skills(env, capsys, monkeypatch):
-    """One command for a fresh checkout: opt in here + install missing seeds."""
+def test_init_opts_the_project_in_and_installs_seeds_and_agents(env, capsys, monkeypatch):
+    """One command for a fresh machine: opt in here + seeds + managed agents."""
     home = env / "home"
     proj = home / "proj"
     proj.mkdir(parents=True)
@@ -518,7 +518,14 @@ def test_init_opts_the_project_in_and_seeds_skills(env, capsys, monkeypatch):
     cfg = json.loads((proj / ".opencode" / "harness.jsonc").read_text())
     assert cfg["plugin"]["scope"] == "project"
     assert list((home / "skills").rglob("SKILL.md")), "seed skills must be installed"
-    assert "seed skills" in capsys.readouterr().out
+    agents = sorted((env / "cfg" / "opencode" / "agents").glob("harness-*.md"))
+    assert agents, "managed agent files must be installed too"
+    first = capsys.readouterr().out
+    assert "seed skills" in first
+    assert f"agents: {len(agents)} new" in first, first
 
     assert cli(env, "init") == 0
-    assert "already active" in capsys.readouterr().out
+    second = capsys.readouterr().out
+    assert "already active" in second
+    assert "agents: 0 new" in second, "agents are idempotent, not rewritten blindly"
+    assert sorted((env / "cfg" / "opencode" / "agents").glob("harness-*.md")) == agents

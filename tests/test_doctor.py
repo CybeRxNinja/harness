@@ -130,6 +130,34 @@ def test_doctor_reports_where_the_plugin_acts(tmp_path, monkeypatch):
     assert "active in this project" in line and "project opt-in" in line, line
 
 
+def test_doctor_warns_when_the_plugin_is_installed_but_not_opted_in(tmp_path, monkeypatch):
+    """Installed here and doing nothing here is the confusing case."""
+    cfg = tmp_path / "cfg"
+    d = cfg / "opencode" / "plugins" / "harness"
+    d.mkdir(parents=True)
+    (d / "server.ts").write_bytes((_shipped() / "harness.ts").read_bytes())
+    (d / "tui.tsx").write_bytes((_shipped() / "tui.tsx").read_bytes())
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+    monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    root = tmp_path / "home" / "proj"
+    root.mkdir(parents=True)
+
+    from harness.doctor import run
+    note = run(root)["checks"]["plugin_scope_note"]
+    assert note.startswith("WARNING") and "harness init" in note, note
+    assert "inactive in this project" in run(root)["checks"]["plugin_scope"]
+
+    (root / ".opencode").mkdir()
+    (root / ".opencode" / "harness.jsonc").write_text("{}\n")
+    assert "plugin_scope_note" not in run(root)["checks"], "active here needs no warning"
+
+
+    # scope=off is an explicit choice, so it is reported but not warned about
+    (root / ".opencode" / "harness.jsonc").write_text('{"plugin":{"scope":"off"}}\n')
+    assert "plugin_scope_note" not in run(root)["checks"]
+
+
 def test_doctor_catches_a_default_model_the_gateways_do_not_serve(tmp_path, monkeypatch):
     """A configured default that is not in the synced list cannot start a
     session (the machine shipped with gpt-6.1-terra -> HTTP 400). Doctor must

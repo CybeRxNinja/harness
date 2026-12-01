@@ -1241,13 +1241,20 @@ const HarnessTui = {
       }
     }
     /**
-     * Scope: the panel and the footer chip exist only in a project that opted
-     * in, the same rule server.ts applies — a `.opencode/harness.jsonc` in the
-     * chain, or the `.opencode/harness/` state dir. setup() is synchronous, so
-     * the answer lands a tick later; until it does, and forever in a project
-     * nobody opted into, every slot renders nothing and no load runs.
+     * Scope: the harness rows and the footer chip exist only in a project that
+     * opted in, the same rule server.ts applies — a `.opencode/harness.jsonc` in
+     * the chain, or the `.opencode/harness/` state dir. setup() is synchronous,
+     * so the answer lands a tick later; until it does nothing renders, and in a
+     * project nobody opted into the sidebar shows the one scope line (with the
+     * fix) while no load runs at all.
      */
     let optedIn = false
+    // "" while the gate is still reading (render nothing yet), then "active"
+    // or "inactive" plus the reason. The reason is what the panel shows in a
+    // project that did not opt in, so the silence is explained rather than
+    // looking like a plugin that failed to load.
+    let scopeState = ""
+    let scopeWhy = ""
     void (async () => {
       try {
         const fs = await import("node:fs")
@@ -1290,12 +1297,15 @@ const HarnessTui = {
         }
         for (const file of files.reverse()) scope = scopeIn(file) || scope
         optedIn = scope === "global" || (scope !== "off" && on)
-        if (optedIn) {
-          await load(true)
-          repaint()
-        } else {
-          log(`TUI inactive (plugin.scope=${scope}, no project opt-in) — \`harness init\` here`)
-        }
+        scopeState = optedIn ? "active" : "inactive"
+        scopeWhy = scope === "off"
+          ? "plugin.scope=off — `harness plugin enable` opts this project in"
+          : "plugin.scope=project, no opt-in in this project — `harness init`"
+        if (optedIn) await load(true)
+        else log(`TUI inactive (${scopeWhy})`)
+        // One reactive bump: the panel swaps from "unknown" (quiet) to the
+        // real rows, or to the inactive line, without waiting for a host event.
+        patch((d) => { d.rev = Number(d.rev ?? 0) + 1 })
       } catch {
         /* no opt-in detected: stay quiet */
       }
@@ -2556,7 +2566,18 @@ const HarnessTui = {
       ctx.ui.slot({
         append: "sidebar.content",
         render: (props: Rec) => {
-          if (!optedIn) return null
+          if (!optedIn) {
+            void view.rev // tracked: the scope gate bumps this when it answers
+            if (scopeState !== "inactive") return null
+            // Say WHY the panel is empty: an install that is active elsewhere
+            // must not look broken here, and the line names the fix.
+            return (
+              <box flexDirection="column">
+                <text fg={th.muted} wrapMode="none" truncate>harness · inactive</text>
+                <text fg={th.muted} wrapMode="none" truncate>{scopeWhy}</text>
+              </box>
+            )
+          }
           rendered(props)
           try {
             // Every closure below starts with a tracked read (view.rev) — see

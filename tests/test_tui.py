@@ -592,3 +592,23 @@ def test_tui_fast_path_ride_the_existing_poll_timer():
     assert tui.index("p = probe()") < tui.index("}, FAST_MS)") < tui.index(
         "animTimer = setInterval(() => {"
     )
+
+
+def test_tui_sidebar_names_the_scope_in_a_project_that_did_not_opt_in():
+    """Not silence: the panel explains the empty state and names the fix.
+
+    An install that is active in another project used to look broken here.
+    Only a KNOWN-inactive project speaks; while the gate is still reading the
+    panel stays quiet, so an opted-in project never flashes a false "inactive".
+    """
+    tui = _tui_text()
+    head = _region(tui, 'append: "sidebar.content"', 'append: "sidebar.footer"')
+    assert 'if (scopeState !== "inactive") return null' in head
+    assert "harness · inactive" in head and "{scopeWhy}" in head
+    gate = _region(tui, "optedIn = scope ===", "const headline")
+    assert 'scopeState = optedIn ? "active" : "inactive"' in gate
+    assert "harness init" in gate and "harness plugin enable" in gate
+    # no reads in that state, and the footer chip stays absent (opencode's own
+    # footer is untouched there).
+    assert "if (!optedIn) return false" in tui
+    assert "render: () => !optedIn ? null : (" in tui

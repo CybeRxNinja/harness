@@ -570,13 +570,14 @@ def cmd_usage(args) -> int:
 
 
 def cmd_init(args) -> int:
-    """Opt THIS project into the plugin and install missing seed skills.
+    """Opt THIS project into the plugin, then install missing seeds + agents.
 
-    `harness setup` is the install-wide half (seeds, model check); this is the
-    per-project half, and it is the one command a fresh checkout needs. Both
-    steps are idempotent, and a `plugin.scope` of `off`/`global` is left as the
+    `harness setup` is the install-wide half (seed skills, model check); this is
+    the per-project half, and it is the one command a fresh machine needs. Every
+    step is idempotent, and a `plugin.scope` of `off`/`global` is left as the
     user chose it instead of being silently rewritten.
     """
+    from . import agents as A
     from .config import load_config, plugin_active, plugin_scope, set_value
     from .paths import project_config_file
     from .skills import ensure_seed_skills
@@ -601,6 +602,16 @@ def cmd_init(args) -> int:
                   f"({', '.join(seeded.new[:5])}{tail}, {len(seeded)} total)")
         else:
             print(f"seed skills: 0 new ({len(seeded)} already present)")
+    # Managed agents are install-wide (`harness-*.md` in opencode's config dir),
+    # so a fresh machine needs them as much as the seeds: without those files a
+    # dispatched worker role has no agent to run as.
+    expected = A.expected_agent_files(root)
+    if not expected:
+        print("agents: definitions missing from this install", file=sys.stderr)
+    else:
+        new = sum(1 for path in expected if not path.exists())
+        A.install_managed_agents(root)
+        print(f"agents: {new} new ({len(expected)} harness agents in {A.agents_dir()})")
     print("restart opencode if it is already running")
     return 0
 

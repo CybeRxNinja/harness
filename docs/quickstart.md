@@ -19,8 +19,8 @@
 6. `harness skills list` / `harness memory search <query>` — the kept operators
    read the same store the plugin writes.
 7. `harness init` — opt this project in (`.opencode/harness.jsonc`) and install
-   any missing seed skills; `harness tui` does the same plus native harness-*
-   agents, then launches stock opencode. Each directory gets its own
+   any missing seed skills and native `harness-*` agents; `harness tui` does the
+   same, then launches stock opencode. Each directory gets its own
    `.opencode/harness/` state. The plugin is inert in a project nobody opted
    into, so a plain `opencode` elsewhere is untouched (`harness plugin status`
    and `harness doctor` say whether and why it is active here).

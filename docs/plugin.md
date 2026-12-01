@@ -21,7 +21,7 @@ everywhere. It is inert unless the session's project opted in — a
 directory opencode keeps its own default agent, tool list and skills.
 
 ```bash
-harness init              # opt THIS project in + install missing seed skills
+harness init              # opt THIS project in + install missing seed skills and harness-* agents
 harness plugin enable     # just the opt-in (.opencode/harness.jsonc)
 harness plugin disable    # plugin.scope=off for this project
 harness plugin status     # installed? active here? (and why)
@@ -30,8 +30,9 @@ harness tui               # launching it here opts the project in
 
 `harness doctor` reports the same answer as a `plugin_scope` check, so an
 installed-but-quiet plugin is visible instead of looking broken. The TUI half
-(scroll area + footer chip) follows the same gate and renders nothing in a
-project that did not opt in.
+follows the same gate: in a project that did not opt in the sidebar shows the
+scope line (`harness · inactive` plus the reason and the fix) instead of
+harness rows, and the footer chip stays absent.
 
 `plugin.scope` in the config layers widens or closes it: `project` (default),
 `global` (every session), `off` (nowhere).

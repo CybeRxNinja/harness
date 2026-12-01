@@ -199,9 +199,18 @@ def run(root: Path, verbose: bool = False) -> dict:
     # HERE, so "installed but quiet in this project" is visible instead of
     # looking like a broken plugin.
     from .config import plugin_active, plugin_scope
+    from .paths import plugin_install_dir
     active, why = plugin_active(root, cfg)
     c["plugin_scope"] = (f"{'active' if active else 'inactive'} in this project "
                          f"({why}; plugin.scope={plugin_scope(cfg)})")
+    # An installed plugin that does nothing HERE is the confusing case (tools
+    # missing, default agent unchanged). Scope=off is an explicit choice, so
+    # only the default project scope gets the warning.
+    if healthy and not active and plugin_scope(cfg) == "project":
+        c["plugin_scope_note"] = (
+            f"WARNING: plugin is installed at {plugin_install_dir()} but this "
+            f"project has not opted in — no tools and no harness agents here; "
+            f"run `harness init` in {root}")
     agents_msg, agents_ok = agents_status(root)
     c["agents"] = agents_msg
     if not agents_ok:

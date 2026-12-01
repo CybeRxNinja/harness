@@ -156,7 +156,7 @@ def status(root: str | Path = ".") -> tuple[str, bool]:
     missing = [p.name for p in expected if not p.exists()]
     stale = [p.name for p in expected if p.exists() and p.read_text(errors="replace") != expected[p]]
     if missing:
-        return f"{agents_dir()} missing {len(missing)} harness agent file(s): {', '.join(sorted(missing))} — re-run: harness plugin install", False
+        return f"{agents_dir()} missing {len(missing)} harness agent file(s): {', '.join(sorted(missing))} — re-run: harness init", False
     if stale:
-        return f"{agents_dir()} — STALE: {', '.join(sorted(stale))}; re-run: harness plugin install", False
+        return f"{agents_dir()} — STALE: {', '.join(sorted(stale))}; re-run: harness init", False
     return f"{agents_dir()} ({len(expected)} harness agents)", True
