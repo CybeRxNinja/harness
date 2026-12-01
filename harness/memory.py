@@ -36,6 +36,10 @@ MEMORY_NAME = "MEMORY.md"
 
 MAX_FACT_LEN = 1000
 MAX_EVIDENCE_LEN = 8000
+# Rows the staging queue may hold before the oldest are dropped. Un-promotable
+# buckets ("outcome", "verified", ...) are never consumed, so without a cap the
+# table grows with every session forever.
+PENDING_CAP = 500
 MEMORY_HEADER = "# MEMORY.md — durable facts (cap {cap} lines, evidence-backed lessons only)"
 
 # A marker at the start of a line says "this was meant to be kept".
@@ -365,6 +369,11 @@ def stage_lesson(con, name: str, diff: str, gist: str) -> int:
     """Stage one evidence excerpt for a lesson (one row = one excerpt)."""
     cur = con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES(?,?,?,?,?)",
                       ("lesson", name[:80], diff[:MAX_EVIDENCE_LEN], gist[:200], int(time.time())))
+    try:
+        con.execute("DELETE FROM pending WHERE id NOT IN "
+                    "(SELECT id FROM pending ORDER BY id DESC LIMIT ?)", (PENDING_CAP,))
+    except Exception:
+        pass
     con.commit()
     return int(cur.lastrowid or 0)
 

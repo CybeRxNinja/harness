@@ -84,8 +84,11 @@ def ingest(db: Path | None = None, ledger: Path | None = None, limit: int = 2000
         return {"ok": False, "added": 0, "total": 0, "skipped": 0,
                 "error": f"database not found: {db}"}
 
-    # Read existing ledger IDs for idempotency
+    # Read existing ledger IDs for idempotency, and remember the newest `at` so
+    # the read below is a tail scan instead of a full walk of every assistant
+    # message the install has ever produced (144 MB / 10k rows on this machine).
     existing_ids: set[str] = set()
+    since_ms = 0
     if ledger.exists():
         try:
             for line in ledger.read_text().splitlines():
@@ -96,6 +99,7 @@ def ingest(db: Path | None = None, ledger: Path | None = None, limit: int = 2000
                     rec = json.loads(line)
                     if "id" in rec:
                         existing_ids.add(str(rec["id"]))
+                        since_ms = max(since_ms, int(rec.get("at") or 0))
                 except Exception:
                     pass
         except Exception:
@@ -105,10 +109,15 @@ def ingest(db: Path | None = None, ledger: Path | None = None, limit: int = 2000
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
-        cur = conn.execute(
-            "SELECT id, session_id, type, seq, time_created, time_updated, data "
-            "FROM session_message WHERE type = 'assistant' ORDER BY id ASC"
-        )
+        sql = ("SELECT id, session_id, type, seq, time_created, time_updated, data "
+               "FROM session_message WHERE type = 'assistant'")
+        args: list[int] = []
+        if since_ms > 0:
+            # One hour of overlap absorbs clock skew and rows whose timestamp
+            # trails their commit; the id set above still makes it idempotent.
+            sql += " AND time_created > ?"
+            args.append(since_ms - 3_600_000)
+        cur = conn.execute(sql + " ORDER BY id ASC", args)
         rows = cur.fetchall()
     except sqlite3.Error as e:
         return {"ok": False, "added": 0, "total": 0, "skipped": 0, "error": str(e)}
@@ -219,13 +228,18 @@ def records(ledger: Path | None = None) -> list[dict]:
     return out
 
 
-def summary(hours: int = 24, by: str = "provider", ledger: Path | None = None) -> dict:
-    """Aggregate usage over the last `hours` hours, grouped by `by`."""
+def summary(hours: int = 24, by: str = "provider", ledger: Path | None = None,
+            rows: list[dict] | None = None) -> dict:
+    """Aggregate usage over the last `hours` hours, grouped by `by`.
+
+    `rows` lets a caller that already read the ledger (models_status) reuse it
+    instead of re-parsing the file once per section.
+    """
     ledger = ledger or ledger_path()
     now = int(time.time() * 1000)
     since = now - hours * 3600 * 1000
 
-    rows = records(ledger)
+    rows = records(ledger) if rows is None else rows
     filtered = [r for r in rows if r.get("at", 0) >= since]
 
     groups: dict[str, dict] = {}
@@ -262,8 +276,13 @@ def summary(hours: int = 24, by: str = "provider", ledger: Path | None = None) -
     }
 
 
-def quota_state(provider: str, now: int | None = None, ledger: Path | None = None) -> dict:
-    """Rolling quota state for a provider from the ledger."""
+def quota_state(provider: str, now: int | None = None, ledger: Path | None = None,
+                rows: list[dict] | None = None) -> dict:
+    """Rolling quota state for a provider from the ledger.
+
+    `rows` is the pre-read ledger, so one status report parses it once instead
+    of once per provider.
+    """
     now = now or int(time.time() * 1000)
     ledger = ledger or ledger_path()
     limits = limits_for(provider)
@@ -283,29 +302,18 @@ def quota_state(provider: str, now: int | None = None, ledger: Path | None = Non
         rpd_limit = free.get("rpd")
         concurrency = free.get("concurrency")
 
-    if ledger.exists():
-        try:
-            for line in ledger.read_text().splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
-                if str(rec.get("provider")) != provider:
-                    continue
-                at = int(rec.get("at") or 0)
-                if at <= 0:
-                    continue
-                if now - at < 60_000:
-                    calls_1m += 1
-                if now - at < 3_600_000:
-                    calls_1h += 1
-                if now - at < 86_400_000:
-                    calls_24h += 1
-        except Exception:
-            pass
+    for rec in (records(ledger) if rows is None else rows):
+        if str(rec.get("provider")) != provider:
+            continue
+        at = int(rec.get("at") or 0)
+        if at <= 0:
+            continue
+        if now - at < 60_000:
+            calls_1m += 1
+        if now - at < 3_600_000:
+            calls_1h += 1
+        if now - at < 86_400_000:
+            calls_24h += 1
 
     exhausted = False
     if rpm_limit is not None and calls_1m >= rpm_limit:
@@ -325,6 +333,7 @@ def quota_state(provider: str, now: int | None = None, ledger: Path | None = Non
 
     return {
         "provider": provider,
+        "known": bool(limits.get("known", True)),
         "calls_1m": calls_1m,
         "calls_1h": calls_1h,
         "calls_24h": calls_24h,

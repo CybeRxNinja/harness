@@ -1,7 +1,7 @@
-"""SQLite stores: facts, todos, workers/waits (live contract), plus legacy tables.
+"""SQLite stores: facts, todos, workers (live contract), plus legacy tables.
 
-The live sidebar reads the todos/waits/workers tables and the plugin reads
-facts straight from disk, so those tables are the contract. Session/message
+The live sidebar reads the todos/workers tables and the plugin reads facts
+straight from disk, so those tables are the contract. Session/message
 writers and the history reader were retired with the headless turn loop; the
 tables stay in SCHEMA so existing databases keep opening. `search` stays: kept
 memory.recall() reads the FTS index through it (degrading to empty when the
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sessio
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, session UNINDEXED, tokenize='porter');
 CREATE TABLE IF NOT EXISTS todos(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, text TEXT, status TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS works(id TEXT PRIMARY KEY, plan TEXT, status TEXT, data TEXT, updated INTEGER);
-CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, session TEXT, name TEXT, category TEXT, model TEXT, status TEXT, cost REAL, updated INTEGER);
+CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, session TEXT, name TEXT, category TEXT, model TEXT, status TEXT, cost REAL, updated INTEGER, child TEXT);
 CREATE TABLE IF NOT EXISTS mailbox(id INTEGER PRIMARY KEY AUTOINCREMENT, sender TEXT, receiver TEXT, receiver_role TEXT, content TEXT, ts INTEGER, delivered INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, source TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, name TEXT, diff TEXT, gist TEXT, ts INTEGER);
@@ -73,6 +73,8 @@ def ensure_column(con: sqlite3.Connection, table: str, column: str, decl: str) -
 def _migrate(con: sqlite3.Connection) -> None:
     """Forward-compatible additions to tables that already exist on disk."""
     ensure_column(con, "mailbox", "delivered", "INTEGER DEFAULT 0")
+    # Background subagent session a worker row is watching (v2.3).
+    ensure_column(con, "workers", "child", "TEXT")
     # Backfill facts_fts for databases written before the triggers above:
     # their facts rows were never seen by facts_fts_ai. The count guard keeps
     # a synced database from taking a write lock just to open, NOT EXISTS

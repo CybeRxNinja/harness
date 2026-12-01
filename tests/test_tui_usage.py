@@ -130,7 +130,7 @@ def test_explorer_cmd_maps_each_platform_under_node():
         print("node not found - behavioural explorerCmd case skipped")
         return
     _, tui = _plugin_texts()
-    source = _slice(tui, "function explorerCmd", "function waitPct")
+    source = _slice(tui, "function explorerCmd", "function lastTurn")
     driver = source + r"""
 function main() {
   console.log(JSON.stringify({

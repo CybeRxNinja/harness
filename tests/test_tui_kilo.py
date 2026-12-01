@@ -258,7 +258,7 @@ def test_next_step_ladder_derived_ordered_and_hidden():
 
     `nextStep()` is a deterministic priority ladder over pre-populated
     `view.`/`data.` fields only (view.note / data.todos / contextLimit+pct /
-    view.waits / view.workersActive) and drives a single `<Row id="next">` in
+    view.workersActive) and drives a single `<Row id="next">` in
     the same repaint/rev system as its siblings. First match wins; it BUILDS an
     action thunk without running it (side-effect free), and each action reuses
     an existing mechanism — the `harness.refresh` keybind, an `open.add(...)`
@@ -286,15 +286,14 @@ def test_next_step_ladder_derived_ordered_and_hidden():
         assert banned not in ladder, f"nextStep must read only pre-populated fields: {banned!r}"
     # every branch reads only fields the panel already populates
     for field in ("view.note", "data.todos", "data.contextLimit", "pct()",
-                  "view.waits", "view.workersActive"):
+                  "view.workersActive"):
         assert field in ladder, f"ladder branch input missing: {field!r}"
     # priority order (first match wins): one marker per branch, in sequence
     markers = [
         "retry the failed scan",   # 1. load error -> re-run refresh
         "finish: ",                # 2. unfinished todo
         "compact soon",            # 3. window pressure
-        'openRow("waits")',        # 4. pending waits
-        'openRow("workers")',      # 5. active workers
+        'openRow("workers")',      # 4. active workers
     ]
     for m in markers:
         assert m in ladder, f"ladder branch marker missing: {m!r}"

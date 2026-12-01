@@ -1,9 +1,8 @@
 """Worker-state readers for `harness doctor`.
 
 The headless pool/spawn/mailbox path was retired: live sessions route
-subagents through opencode's native `task` tool (see the orchestrator agent in
-harness-opencode.json), and the sidebar reads the `workers`/`waits` tables
-directly. What remains here are the two read-only helpers doctor needs to
+subagents through opencode's native `subagent` tool (see the orchestrator agent
+in harness-opencode.json), and the sidebar reads the `workers` table directly. What remains here are the two read-only helpers doctor needs to
 classify worker rows without importing the deleted machinery.
 """
 from __future__ import annotations

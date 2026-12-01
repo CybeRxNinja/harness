@@ -1,28 +1,24 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-const { modelsStatusLines, autosyncGate, routeLines } = await import(
+const { modelsStatusLines, autosyncGate, recallSignature, recallAlreadyCovered,
+  recallNormalize, recallInSession, orderSkills } = await import(
   "../harness/plugin/harness.ts"
 );
 
 const STATUS = {
-  counts: { available: 10, free: 3, verified: 2, strong_free_verified: 1 },
+  counts: { available: 10, free: 3, strong_free: 1 },
   sync: { age_s: 120, stale: false, last_error: "" },
   recent: [
     {
       model: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
-      pin: "kilo/nvidia/nemotron-3-ultra-550b-a55b:free#high",
       tier: "strong",
       free: true,
-      health: "ok",
     },
     {
       model: "opencode/withdrawn-free",
-      pin: "opencode/withdrawn-free#max",
       tier: "strong",
       free: true,
-      health: "failed",
-      reason: "provider.no-route: Model unavailable",
     },
   ],
   providers: [
@@ -31,18 +27,19 @@ const STATUS = {
       quota: { exhausted: true, remaining_day: 0, note: "free: 200 requests/hour/IP" },
     },
   ],
-  warnings: ["no verified strong free model — free strong work may fail"],
+  warnings: ["no models — run `harness models sync`"],
 };
 
 describe("models_status formatting", () => {
-  it("prints counts, strong-free pins, failures, quota and warnings", () => {
+  it("prints counts, strong-free models, quota and warnings", () => {
     const text = modelsStatusLines(STATUS);
-    assert.match(text, /10 available, 3 free, 2 verified, 1 strong-free-verified/);
-    assert.match(text, /strong-free-verified: kilo\/nvidia\/nemotron/);
-    assert.match(text, /recent failures: opencode\/withdrawn-free: provider\.no-route/);
+    assert.match(text, /10 available, 3 free, 1 strong-free/);
+    assert.match(text, /strong-free: kilo\/nvidia\/nemotron/);
     assert.match(text, /quota kilo/);
-    assert.match(text, /warning: no verified strong free model/);
+    assert.match(text, /warning: no models/);
     assert.doesNotMatch(text, /undefined/);
+    // No routing vocabulary: only the inventory this install can name.
+    assert.doesNotMatch(text, /verified|NOT WORKING|unchecked/);
   });
 
   it("never prints undefined for an empty status and caps at 15 lines", () => {
@@ -53,6 +50,60 @@ describe("models_status formatting", () => {
 
   it("handles a missing response", () => {
     assert.equal(modelsStatusLines(null), "models_status: empty response");
+  });
+});
+
+describe("memory recall dedupe", () => {
+  it("treats word order and punctuation as the same question", () => {
+    assert.equal(recallSignature("Auth token, refresh?"),
+      recallSignature("refresh auth token"));
+    assert.equal(recallSignature("a b"), "");
+  });
+
+  it("refuses a repeat, and a narrower subset of an earlier question", () => {
+    const seen = [recallSignature("auth token refresh design")];
+    assert.equal(recallAlreadyCovered("refresh auth token", seen), true);
+    assert.equal(recallAlreadyCovered("auth refresh", seen), true);
+    assert.equal(recallAlreadyCovered("database migration", seen), false);
+  });
+
+  it("does not treat a broader question as already answered", () => {
+    const seen = [recallSignature("auth refresh")];
+    assert.equal(recallAlreadyCovered("auth refresh database", seen), false);
+  });
+});
+
+describe("memory recall skips what the session already shows", () => {
+  const transcript = recallNormalize(
+    "We decided: the plugin loader needs codemode false\nso the tool stays visible."
+  );
+
+  it("matches a fact regardless of case, source tag and punctuation", () => {
+    assert.equal(recallInSession("- [decision] The plugin loader needs codemode false", transcript), true);
+    assert.equal(recallInSession("- [turn] plugin loader, needs CODEMODE false!", transcript), true);
+  });
+
+  it("does not match a fact the transcript never carried", () => {
+    assert.equal(recallInSession("- [chat] unrelated fact about socks", transcript), false);
+  });
+
+  it("never matches short generic fragments, or an empty transcript", () => {
+    assert.equal(recallInSession("- [turn] tests pass", transcript), false);
+    assert.equal(recallInSession("- [turn] The plugin loader needs codemode false", ""), false);
+  });
+});
+
+describe("skills_list ordering", () => {
+  it("lists a ranked skill once, then the rest", () => {
+    const items = [{ id: "a" }, { id: "b" }, { id: "c" }];
+    // matchSkills returns spread copies, not the same object references
+    const ranked = [{ ...items[0], score: 3 }, { ...items[1], score: 2 }];
+    assert.deepEqual(orderSkills(items, ranked).map((s) => s.id), ["a", "b", "c"]);
+  });
+
+  it("keeps the original list when nothing ranked", () => {
+    const items = [{ id: "a" }, { id: "b" }];
+    assert.equal(orderSkills(items, []), items);
   });
 });
 
@@ -81,63 +132,5 @@ describe("autosyncGate", () => {
     assert.equal(state.sessions.size, 200);
     assert.equal(state.sessions.has("ses_0"), false);
     assert.equal(state.sessions.has("ses_new"), true);
-  });
-});
-
-describe("models_route formatting", () => {
-  it("appends a quota note when a row carries one", () => {
-    const text = routeLines([
-      {
-        role: "deep",
-        pin: "kilo/nvidia/nemotron:free#high",
-        tier: "strong",
-        free: true,
-        strengths: ["reasoning", "code"],
-        released: "2026-08-01",
-        health: "ok",
-        quota_note: "2/200 rph",
-      },
-    ]);
-    assert.match(text, /reasoning\+code/);
-    assert.match(text, /released 2026-08-01/);
-    assert.match(text, /quota 2\/200 rph/);
-    assert.match(text, /working/);
-  });
-
-  it("keeps the failed and unchecked verdicts", () => {
-    const text = routeLines([
-      { role: "deep", pin: "acme/x#high", tier: "strong", health: "failed",
-        reason: "provider.quota: no credits", source: "manual" },
-      { role: "explore", pin: "freeco/tiny-free#low", tier: "cheap", health: "unverified", free: true },
-    ]);
-    assert.match(text, /NOT WORKING: provider\.quota/);
-    assert.match(text, /unchecked/);
-    assert.match(text, /Do not dispatch: deep/);
-    assert.match(text, /manual model is never substituted/);
-
-    // An auto-mode row that starved did not lose a manual pin: do not tell the
-    // orchestrator the owner's model was at fault.
-    const auto = routeLines([
-      { role: "deep", pin: "acme/x#high", tier: "strong", health: "failed", reason: "no route" },
-    ]);
-    assert.match(auto, /Do not dispatch: deep — report the role blocked\./);
-    assert.doesNotMatch(auto, /manual model is never substituted/);
-  });
-
-  it("shows a pin's cross-topic council record when it has one", () => {
-    const text = routeLines([
-      { role: "deep", pin: "acme/x#high", tier: "strong", health: "ok",
-        standing: { wins: 3, losses: 1 } },
-    ]);
-    assert.match(text, /council W3\/L1/);
-    const plain = routeLines([
-      { role: "deep", pin: "acme/x#high", tier: "strong", health: "ok" },
-    ]);
-    assert.doesNotMatch(plain, /council W/);
-    assert.doesNotMatch(plain, /undefined/);
-  });
-
-  it("says so when nothing is routed", () => {
-    assert.match(routeLines([]), /no routed roles/);
   });
 });

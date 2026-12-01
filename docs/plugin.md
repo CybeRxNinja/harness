@@ -14,6 +14,12 @@ opencode                                                     # stock opencode; t
 
 (From a checkout instead: `pip install -e .` then plain `harness plugin install`.)
 
+`harness plugin status [--json]` compares the installed bytes with this build
+and exits non-zero when the plugin is missing or stale; `harness plugin
+uninstall` removes the plugin and the generated `harness-*` agent files, so
+cleanup is one command. `harness agents list|status|install|uninstall` manages
+the agent files alone, without touching the plugin.
+
 The plugin lands at `~/.config/opencode/plugins/harness/` as a directory with
 two entrypoints — `server.ts` (skills/tools/hooks) and `tui.tsx` (a footer
 status chip in the TUI) — and is auto-loaded by opencode v2; no entry in
@@ -39,17 +45,15 @@ All five are registered through the v2 plugin context from `setup(ctx)`:
    (`harness/data/skills/<category>/<name>/SKILL.md`) into opencode's skill store
    so they're loadable by id without editing `opencode.json`.
 2. **Native tools** — `ctx.tool.transform` adds
-   `skills_list`/`skill_view`/`memory_recall`, the routing/market tools
-   (`models_status`, `models_route`, `panel_route`, `council`, `pipeline`),
+   `skills_list`/`skill_view`/`memory_recall`, `models_status`, `pipeline`,
    `risk_check`,
-   `secret_exec`, plus `todowrite`/`todoread` and
-   `wait` as *direct* tools (`options: { codemode: false }`; the v2 default is
-   Code-Mode-only, where a by-name call fails with "No tool named … is currently
-   available"). They read local disk + SQLite directly (no gateway, no extra
-   process). `todowrite`/`todoread` are the plan tools opencode 2.x no longer
-   ships, backed by the harness todo space (below). `wait` takes
-   `{label, timeout_s (1–600s), hint?}` and returns an expiry nudge to check
-   the task and act.
+   `secret_exec`, `manage` (MCP servers, plugins, agents, skills),
+   plus `todowrite`/`todoread` as *direct* tools (`options:
+   { codemode: false }`; the v2 default is Code-Mode-only, where a by-name call
+   fails with "No tool named … is currently available"). They read local disk +
+   SQLite directly (no gateway, no extra process). `todowrite`/`todoread` cover
+   opencode 2.3's opt-in `experimental.todo`, backed by the harness todo space
+   (below). Background subagents are native in 2.3, so there is no `wait` tool.
 3. **Output condensing** — the `ctx.tool.hook("execute.after")` hook collapses
    oversized tool results in place (errors pass through untouched).
 4. **Compaction memory** — the `ctx.session.hook("compaction")` hook recalls
@@ -58,7 +62,9 @@ All five are registered through the v2 plugin context from `setup(ctx)`:
    transcript is not what a compaction destroys.
 5. **Auto-memory** — the `ctx.session.hook("context")` hook persists durable
    facts + progress notes from live turns (which never run through the Python
-   loop), deduped per assistant message; never throws into generation.
+   loop), deduped per assistant message; never throws into generation. It also
+   hands the same message history to the recall state, so `memory_recall` never
+   returns a fact the session's messages already carry (`docs/memory.md`).
 
 The loader only accepts a default-exported object with a string `id` plus an
 `effect` or `setup` function, and `setup` must return a cleanup function or
@@ -66,17 +72,35 @@ nothing — any other returned value is called as a cleanup function and kills
 plugin activation. The file therefore has no imports and returns nothing; see
 `harness/plugin/README.md` for the full contract.
 
+## The management tool (`manage`)
+
+Installing and cleaning up the four opencode surfaces no longer needs a shell
+turn or a worker. `manage({area, action, name?, …})` relays to the same
+deterministic CLI the terminal uses — no model request, no probe, no restart
+beyond the `opencode reload` the MCP commands already do:
+
+| `area` | actions | notes |
+| --- | --- | --- |
+| `mcp` | `list` `add` `remove` `prune` | `add` takes `command` (local) or `url` (remote) plus `env`/`headers` as K=V objects; `prune` drops local entries whose command no longer resolves (disabled ones stay) |
+| `plugin` | `status` `path` `install` `uninstall` | `status` exits non-zero when the installed bytes are missing or stale |
+| `agents` | `list` `status` `install` `uninstall` | only `harness-*.md`; a hand-written agent is never touched |
+| `skills` | `list` `remove` | one skill directory inside a store harness already reads |
+
+`global: true` targets the user config instead of the project. Destructive
+verbs (`remove`, `uninstall`, `prune` without `dry_run`) **preview** and change
+nothing until the call also passes `confirm: true`, so a model slip costs a
+round trip rather than a deleted MCP entry or agent file.
+
 ## The todo space (one plan, shared)
 
-opencode 2.0.14 ships **no todo tool**, and its `todo` table is legacy: nothing
-past 2.0.13 writes it. A session's plan therefore had nowhere to live, and the
-sidebar's Todo row could only ever read `0 items`. Harness gives it one place:
+opencode 2.3 ships `todowrite` only when `experimental.todo` is enabled, and
+its `todo` table belongs to that opt-in store. Harness keeps one plan in a
+place every surface can read, whether or not the flag is on:
 
 | who | how |
 | --- | --- |
 | the model | `todowrite` (replaces this session's list) and `todoread` |
 | the sidebar panel | reads the same table — this session's list, else the newest in the project |
-| the compaction brief | carries the still-open items into the summary |
 | the compaction brief | carries the still-open items into the summary |
 
 The table lives in `<project>/.opencode/harness/sessions.db` →
@@ -173,7 +197,7 @@ until the list changes again.
 
 Every value is read the same way opencode reads it, so the panel agrees with the
 app's own readout: total tokens = in + out + reasoning + cache read + write,
-cost from `session.cost(sid)`. Usage spans the `task` tool's **subagent
+cost from `session.cost(sid)`. Usage spans the `subagent` tool's **child
 sessions** too — a child is a separate `Session.Info` with its own tokens, so
 the panel discovers the family (`session.sync(sid, {children:true})` +
 `session.family(sid)`, the same set opencode's `session.cost` sums) and merges
@@ -187,10 +211,10 @@ the panel look like an overlay bolted onto the app instead of part of it.
 | --- | --- | --- |
 | header | — | session id, non-zero skill/fact counts (`data.session.get(sid)`; a zero count is omitted, never printed as `0 facts`) |
 | Window | `used / limit in context`, model · agent — value tinted `feedback.warning` at ≥ 80% | `session.tokens` + the provider's `models[id].limit.context`; `used` is the **last assistant message** (opencode's header rule), not the lifetime sum |
-| Tokens | `input · output` (with a muted `(incl. N subagents)` annotation), `reasoning · cache` (a `cache write` line only when non-zero; a muted `↳ workers: input … · output … · cache …` per-type children split and a `+ N subagents · M tok` line when subagents spent anything) — no cost line: the value already carries it | `session.get(sid).tokens` **merged over `session.family(sid)`** (this session + its `task` children — the single-row read was the "not counting sub-agents" bug), cost from `session.cost(sid)` (already family-summing) with a hand-summed fallback |
+| Tokens | `input · output` (with a muted `(incl. N subagents)` annotation), `reasoning · cache` (a `cache write` line only when non-zero; a muted `↳ workers: input … · output … · cache …` per-type children split and a `+ N subagents · M tok` line when subagents spent anything) — no cost line: the value already carries it | `session.get(sid).tokens` **merged over `session.family(sid)`** (this session + its `subagent` children — the single-row read was the "not counting sub-agents" bug), cost from `session.cost(sid)` (already family-summing) with a hand-summed fallback |
 | Models | per **used** provider a bare `name:` header (no catalog counts), then aligned `model … N steps`; value = models/providers this session actually routed through (`not used` before the first message, whose `· selected` fallback row is not counted as usage) | assistant messages of this session **and of its subagent sessions** grouped by provider/model — re-read on **every** pass, so it fills as the message store does |
-| Todo | value is progress, `1/4 done` (+ `· project` for a fallback list); rows are `● completed ◐ in_progress ○ pending ✕ cancelled` + text — this session's list, else the project's newest — **opens itself** when the list changes; **hidden when empty** | the harness todo space, read-only |
-| Workers | `◐ running ○ queued ● done ✕ error ! timeout ~ stale` + worker name + age of its last update, newest first; value is live occupancy (`2 active` / `idle`); **hidden when empty** | the `workers` table in the same `sessions.db` — **project-wide, not session-scoped**: the server half records the row when the `task` tool starts a worker, so a worker belongs to the project, not to the opencode session that asked for it. The active count comes from SQL, not the six displayed rows (a long worker can sit outside the newest ones). Deliberately no `stale` verdict here — `harness doctor` owns that rule (`budgets.worker_timeout_s` × 2) and a second copy would drift; the age is printed instead (`◐ map-auth · running 42m`) |
+| Todo | value is progress, `1/4 done` (+ `· project` for a fallback list); rows are `● completed ◐ in_progress ○ pending ✕ cancelled` + text — this session's list, else the project's newest — click to expand; **hidden when empty** | the harness todo space, read-only |
+| Workers | `◐ running ○ queued ● done ✕ error ! timeout ~ stale` + worker name + age of its last update, newest first; value is live occupancy (`2 active` / `idle`); **hidden when empty** | the `workers` table in the same `sessions.db` — **project-wide, not session-scoped**: the server half records the row when the `subagent` tool starts a worker, so a worker belongs to the project, not to the opencode session that asked for it. The active count comes from SQL, not the six displayed rows (a long worker can sit outside the newest ones). Deliberately no `stale` verdict here — `harness doctor` owns that rule (`budgets.worker_timeout_s` × 2) and a second copy would drift; the age is printed instead (`◐ map-auth · running 42m`) |
 | Skills | the bundled harness skills, `… +N more` past five — first row is `last used` when a skill was loaded | `location.skill` after `sync()`, plus `ui-state.json.last_skill` |
 | Agents | the registered agents — opencode's internal `compaction`/`title` plumbing agents are filtered out, the active agent is listed first with `●`, `… +N more` past five | `location.agent` after `sync()` |
 | Memory | durable facts for the project — value is a real `count(*)`; **hidden at zero**; last risk preview can appear as the first detail row | the same `sessions.db` the server half uses, plus `ui-state.json.last_risk` |
@@ -285,7 +309,7 @@ Implementation notes worth keeping (all probed against opencode 2.0.11):
   probe cannot see — the probe reads no row bodies, so an edit to an OLDER
   assistant row (a retried step's cost) surfaces only here. One timer before,
   one timer after: the fast tick is the interval that already existed,
-  re-ticked, and the separate 1s Waits countdown tick is unchanged.
+  re-ticked.
 - **The refresh stands down when nothing is on screen.** opencode loads this
   entrypoint in the long-lived server process too, where no slot ever renders;
   ticking there meant a session message walk + four store syncs + two SQLite
@@ -310,7 +334,8 @@ not by merging into `~/.config/opencode/opencode.json`:
 
 - `harness-orchestrator`, `harness-ask`, `harness-debug`, `harness-review`, and
   `harness-plan`, plus the `mode: subagent` specialists the orchestrator routes
-  to (`harness-explore`, `harness-librarian`, `harness-plan-consultant`,
+  to (`harness-quick`, `harness-deep`, `harness-explore`, `harness-librarian`,
+  `harness-plan-consultant`,
   `harness-plan-reviewer`, `harness-code-reviewer`, `harness-test-engineer`,
   `harness-security-auditor`), with permissions rendered from the same
   `risk.py` policy that powers the classifier. No `model` keys: every agent
@@ -424,8 +449,6 @@ mismatch you see elsewhere is instantly attributable.
   version straight from the binary, and the effective LSP state (`enabled /
   overridden / disabled / unset` for this project's config).
 - A long chat: when the session compacts, the recalled memory brief is applied.
-- `wait` parks the turn on a labelled countdown and returns an expiry nudge;
-  while it pends, the sidebar's `Waits` row counts it down.
 - Former live smoke (deleted — `scripts/opencode_smoke.py`; CI runs only the
   `test` job): used to boot a real `opencode serve`, force activation, and
   assert the plugin was `active` with the bundled skills seeded.

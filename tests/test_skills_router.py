@@ -118,7 +118,10 @@ def test_skills_list_query_is_optional_and_marks_the_likely_ones():
     assert "query: { type: \"string\"" in handler
     assert "const ranked = query ? matchSkills(items, query) : []" in handler
     assert "`likely for this task: ${ranked.map" in handler, "the ranked ids are named up front"
-    assert "ranked.includes(s) ? \"◆\" : \"-\"" in handler, "matched rows are marked"
+    assert "rankedIds.has(String(s.id ?? s.name ?? \"\")) ? \"◆\" : \"-\"" in handler, \
+        "matched rows are marked by id"
+    assert "orderSkills(items, ranked)" in handler, \
+        "ranking dedupes by id; matchSkills returns spread copies"
     # no query keeps the original output byte-for-byte: the guessed line is ""
     # and every row keeps the "-" marker
     assert ": \"\"\n            const text" in handler

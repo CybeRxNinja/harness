@@ -41,7 +41,7 @@ def test_agent_prompts_carry_the_resource_discipline():
     assert "never load a whole large file" in orch
     assert "screenshots or images" in orch
     assert ".opencode/temp/" in orch
-    assert "at most 2 per wave" in orch
+    assert "at most 2 active children per wave" in orch
     review = data["agent"]["code-reviewer"]["prompt"]
     assert "static review only" in review
     assert "browser" in review

@@ -3,12 +3,11 @@
 ## 1. Native opencode tools (primary — no extra process)
 
 The stock-opencode plugin (`harness/plugin/harness.ts`) exposes
-`skills_list` / `skill_view` / `memory_recall` / `todowrite` / `todoread` /
-`wait` as **native tools** — no MCP hop, no stdio framing to break (reads
+`skills_list` / `skill_view` / `memory_recall` / `manage` / `todowrite` /
+`todoread` as **native tools** — no MCP hop, no stdio framing to break (reads
 `~/.harness/skills/` + local SQLite directly). This is what opencode agents
-use. No `mcp.*` block is needed for them. `wait` takes
-`{label, timeout_s 1..600, hint?}` and returns an expiry nudge telling you to
-check the task's status and act on it.
+use. No `mcp.*` block is needed for them. Background `subagent` children are
+native in opencode 2.3, so harness no longer ships a `wait` tool.
 
 ## 2. MCP servers (`harness mcp`)
 
@@ -23,6 +22,7 @@ harness mcp add github --command "npx -y @modelcontextprotocol/server-github" \
 harness mcp add docs --url https://example.com/mcp \
   --header "Authorization=Bearer ..."      # remote server
 harness mcp remove github [--global]
+harness mcp prune [--dry-run] [--global] # remove entries whose command is gone
 ```
 
 - **list** reads `<root>/opencode.json` and `~/.config/opencode/opencode.json`
@@ -37,6 +37,15 @@ harness mcp remove github [--global]
   only that server's entry from the `mcp` block in place, so comments, the
   `model` key and every other setting keep their exact bytes. It writes a
   `opencode.json.bak` first and refuses to touch a block it cannot parse.
+- **prune** is the cleanup half: it removes local entries whose command binary
+  no longer resolves (a deleted package, a renamed npx shim). Disabled servers
+  are left alone, `--dry-run` lists without writing, and no process starts.
+
+In an opencode session the same operations are one native tool:
+`manage({area: "mcp", action: "list|add|remove|prune", command?, url?, env?,
+headers?, global?, dry_run?, confirm?})`. It relays to `harness mcp`, so the
+reload and the `0600` narrowing behave identically; `remove` and `prune` preview
+until `confirm: true` is passed.
 
 Adding a server starts a process on the host: an agent should do it only when
 the owner asked. Never put a token in the command line or a chat message — use

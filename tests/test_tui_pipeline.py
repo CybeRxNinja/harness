@@ -59,7 +59,7 @@ const doc = {
   ],
   stages: [
     stage(1, "triage"),
-    stage(2, "plan", { enabled: "auto", council: "auto",
+    stage(2, "plan", { enabled: "auto",
       workers: ["plan-consultant", "plan-reviewer"] }),
     stage(3, "build", { workers: ["general"] }),
     stage(4, "verify", { workers: ["test-engineer"], optional: ["code-reviewer"] }),
@@ -74,12 +74,11 @@ project.stages[3] = stage(4, "verify", { workers: ["test-engineer"], optional: [
 project.plan_when = [{ id: "security", text: "security" }]
 
 const always = JSON.parse(JSON.stringify(doc))
-always.stages[1] = stage(2, "plan", { enabled: true, council: false,
+always.stages[1] = stage(2, "plan", { enabled: true,
   workers: ["plan-consultant", "plan-reviewer"] })
 always.plan_when = []
 const never = JSON.parse(JSON.stringify(always))
 never.stages[1].enabled = "auto"
-never.stages[1].council = "auto"
 
 const autoModel = JSON.parse(JSON.stringify(doc))
 autoModel.model = ""
@@ -128,7 +127,7 @@ def test_default_plan_lists_stages_workers_triggers_and_budget():
     assert "3 build · general" in lines, lines
     assert "4 verify · test-engineer (+code-reviewer)" in lines, lines
     assert "5 report · no spawn" in lines, lines
-    assert "plan auto · council auto" in lines, lines
+    assert "plan auto" in lines, lines
     assert "model acme/reason-9" in lines, lines
     # five default triggers, but the narrow row names two and counts the rest
     assert "when multi_file, ambiguous (+3)" in lines, lines
@@ -161,7 +160,7 @@ def test_the_model_line_tracks_models_model():
     if out is None:
         print("node not found - Pipeline formatter case skipped")
         return
-    assert "model auto (tier router)" in out["autoModel"], out["autoModel"]
+    assert "model unresolved" in out["autoModel"], out["autoModel"]
     assert "model other/fast-1" in out["swapped"], out["swapped"]
     assert out["defaults"] != out["swapped"], "a model change must move the row"
     diff = [a for a, b in zip(out["defaults"], out["swapped"]) if a != b]
@@ -173,7 +172,7 @@ def test_plan_policy_reads_always_and_never_automatic():
     if out is None:
         print("node not found - Pipeline formatter case skipped")
         return
-    assert "plan always · council off" in out["always"], out["always"]
+    assert "plan always" in out["always"], out["always"]
     assert not any(l.startswith("when ") for l in out["always"]), out["always"]
     assert "plan never automatic" in out["never"], out["never"]
     assert not any(l.startswith("when ") for l in out["never"]), out["never"]

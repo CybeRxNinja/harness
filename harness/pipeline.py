@@ -1,14 +1,18 @@
 """The effective stage plan the orchestrator follows for one project.
 
 The five stage ids are semantic and always run in ``STAGE_ORDER``; project
-config decides which of them run, who runs them, when planning is needed,
-whether the council is used, and the spawn budget. ``harness pipeline`` and
-the plugin's ``pipeline`` tool both read this module, so the agent prompt never
-hard-codes a project's process.
+config decides which of them run, who runs them, when planning is needed, and
+the spawn budget. ``harness pipeline`` and the plugin's ``pipeline`` tool both
+read this module, so the agent prompt never hard-codes a project's process.
 """
 from __future__ import annotations
 
 STAGE_ORDER = ("triage", "plan", "build", "verify", "report")
+
+# Roles opencode provides itself; every other role is installed as a native
+# `harness-<role>.md` file. The plan must name what a dispatch actually takes,
+# or an orchestrator that follows it literally spawns an id that does not exist.
+BUILTIN_ROLES = frozenset({"general", "build", "plan"})
 
 PLAN_TRIGGERS = {
     "multi_file": "the task touches more than one file or module",
@@ -25,7 +29,7 @@ STAGE_DEFAULTS = {
     "triage": {"enabled": True, "workers": [], "optional": [], "note": ""},
     "plan": {"enabled": "auto",
              "workers": ["plan-consultant", "plan-reviewer"],
-             "optional": [], "council": "auto", "note": ""},
+             "optional": [], "note": ""},
     "build": {"enabled": True, "workers": ["general"], "optional": [], "note": ""},
     "verify": {"enabled": True, "workers": ["test-engineer"],
                "optional": ["code-reviewer"], "note": ""},
@@ -38,7 +42,7 @@ DEFAULT_PIPELINE = {
     "max_spawns": 8,
 }
 
-_FIELDS = {"enabled", "workers", "optional", "council", "note"}
+_FIELDS = {"enabled", "workers", "optional", "note"}
 
 
 def _fail(where: str, message: str) -> None:
@@ -96,15 +100,9 @@ def stages(cfg: dict) -> list[dict]:
         if sid == "plan":
             if s["enabled"] not in (True, False, "auto"):
                 _fail("stages.plan.enabled", 'must be true, false or "auto"')
-            council = s.get("council", "auto")
-            if council not in (True, False, "auto"):
-                _fail("stages.plan.council", 'must be true, false or "auto"')
-            s["council"] = council
         else:
             if not isinstance(s["enabled"], bool):
                 _fail(f"stages.{sid}.enabled", "must be true or false")
-            if "council" in spec:
-                _fail(f"stages.{sid}.council", "is only valid on the plan stage")
 
         s["workers"] = _roles(s.get("workers"), f"stages.{sid}.workers")
         s["optional"] = _roles(s.get("optional"), f"stages.{sid}.optional")
@@ -123,7 +121,21 @@ def stages(cfg: dict) -> list[dict]:
         s["note"] = " ".join(note.split())
 
         out.append({"order": order, "id": sid, **s})
+    # Resolve each role to its dispatchable agent id once, so the summary the
+    # orchestrator reads names `harness-plan-consultant`, not a bare role.
+    for s in out:
+        s["dispatch"] = [dispatch_id(r) for r in s["workers"]]
+        s["optional_dispatch"] = [dispatch_id(r) for r in s["optional"]]
     return out
+
+
+def dispatch_id(role: str) -> str:
+    """The agent id a stage role is spawned as. Unknown roles keep the shape
+    `harness-<role>` so `pipeline --check` reports the missing file by name."""
+    role = str(role)
+    if role in BUILTIN_ROLES:
+        return role
+    return role if role.startswith("harness-") else f"harness-{role}"
 
 
 def plan_when(cfg: dict) -> list[dict]:
@@ -164,11 +176,10 @@ def effective(cfg: dict, info: dict | None = None, root: str = ".") -> dict:
             "project": info.get("project"),
         },
         # The owner's one model choice is part of the plan: every worker in
-        # every stage runs it at the role's variant. It defaults to the model
-        # opencode itself runs with, so the plan and `models route` cannot
-        # disagree; empty only when no model is configured anywhere, and then
-        # the legacy tier router picks per role. Keeping it in the document is
-        # what makes the sidebar row change when the model moves.
+        # every stage inherits it. It defaults to the model opencode itself
+        # runs with; empty only when no model is configured anywhere. Keeping
+        # it in the document is what makes the sidebar row change when the
+        # model moves.
         "model": _owner(cfg)[0],
         "model_source": _owner(cfg)[1],
         "stages": stages(cfg),
@@ -194,7 +205,7 @@ def summary(doc: dict) -> str:
     lines = [
         f"pipeline for {doc.get('root') or '.'}",
         f"source: {'; '.join(sources) or 'defaults'}",
-        f"model: {doc.get('model') or 'auto (tier router)'}"
+        f"model: {doc.get('model') or 'unresolved (set models.model or opencode.json)'}"
         + (f" (from {doc['model_source']})"
            if doc.get("model") and doc.get("model_source") != "models.model" else ""),
     ]
@@ -206,21 +217,18 @@ def summary(doc: dict) -> str:
                 plan_disabled = True
             lines.append(f"{label} — SKIPPED")
             continue
-        who = " + ".join(s.get("workers") or []) or "orchestrator (no spawn)"
+        who = " + ".join(s.get("dispatch") or s.get("workers") or []) or "orchestrator (no spawn)"
         bits = []
         if s["id"] == "plan":
             bits.append("when: always" if s.get("enabled") is True
                         else "when: auto (triage decides)")
-            council = s.get("council", "auto")
-            bits.append("council: off" if council is False else
-                        "council: always" if council is True else
-                        "council: auto (design fork)")
         line = f"{label} — {who}"
         if bits:
             line += "; " + "; ".join(bits)
         lines.append(line)
         if s.get("optional"):
-            lines.append(f"   optional for a named risk: {' + '.join(s['optional'])}")
+            opt = s.get("optional_dispatch") or s["optional"]
+            lines.append(f"   optional for a named risk: {' + '.join(opt)}")
         if s.get("note"):
             lines.append(f"   note: {s['note']}")
     plan = next((s for s in doc.get("stages") or [] if s["id"] == "plan"), None)
@@ -249,11 +257,20 @@ def check(doc: dict, known: set[str] | list[str]) -> dict:
     into a failed spawn at task time.
     """
     known_roles = {str(r) for r in known}
+
+    def resolvable(role: str) -> bool:
+        """A role is fine either bare (installed role, builtin) or prefixed."""
+        if role in known_roles:
+            return True
+        return role.startswith("harness-") and role[len("harness-"):] in known_roles
+
     roles: list[dict] = []
     for s in doc.get("stages") or []:
         for kind in ("workers", "optional"):
             for role in s.get(kind) or []:
-                roles.append({"stage": s["id"], "kind": kind,
-                              "role": str(role), "ok": str(role) in known_roles})
+                role = str(role)
+                roles.append({"stage": s["id"], "kind": kind, "role": role,
+                              "agent": dispatch_id(role),
+                              "ok": resolvable(role)})
     missing = [r for r in roles if not r["ok"]]
     return {"ok": not missing, "roles": roles, "missing": missing}

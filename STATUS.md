@@ -1,7 +1,7 @@
 # Harness — status
 
-`python -m pytest -q` → **449 passed, 8 skipped** (`HARNESS_MOCK=1`, as CI runs it);
-`node --test` → **48 passed** across the plugin suites.
+`HARNESS_MOCK=1 python -m pytest -q` → **381 passed** (7 skip without `bun` on PATH);
+`node --test tests/*.test.mjs` → **45 passed**.
 The headless CLI path was retired (9 modules + 4 commands deleted; live features run in the
 plugin) — history lives in `git log`; this file is current state only.
 
@@ -9,68 +9,38 @@ plugin) — history lives in `git log`; this file is current state only.
 
 Python core + one stock-opencode v2 plugin (`harness/plugin/{harness.ts,tui.tsx}`). No fork, no
 relay, no API keys in harness: models come from your opencode config, and every agent inherits your
-default. 2.3k lines across 12 modules, stdlib-only, SQLite for state.
+default. ~6.1k lines across 18 Python modules, stdlib-only, SQLite for state.
 
 ## Model awareness and a usage ledger
 
-`harness models status [--json]` answers, without probing, what is usable now: synced/free/
-verified counts, recent-model health, per-provider 24h usage and quota, and warnings (stale
-sync, last error, failed recents, exhausted provider). `models sync --auto` runs at most once
-per 6h — or when recents changed / the last sync failed — under an flock, and never erases the
-last good list when `opencode models` fails. A provider is skipped only when its published free
-window is spent and another candidate has room; if every candidate is spent, the row says so
-instead of routing into a 429. `provider.no-route`/`not-found` now retire only that model, never
-the whole gateway, and `check_roles` keeps probing until the role's WANTED tier is verified
-(previously a verified mid stopped the walk and `deep` answered mid forever).
+`harness models status [--json]` answers, from cache and without any probe, what this install
+can name: available/free/strong-free counts, sync age plus stale flag and last error, the ten
+most recent models, and per provider its 24h usage plus published quota/limits. Warnings name
+a missing or stale list, a failed sync, an exhausted provider and a benchmark table older than
+90 days. `models sync --auto` runs at most once per 6h — or when recents changed / the last
+sync failed — under an flock, and never erases the last good list when `opencode models` fails.
+There is no health probe and no tier walk: the old `models-health.json` ledger is ignored, and
+the last good list is the only claim about usability.
 
 Usage is ingested from opencode's `session_message` rows into `~/.harness/usage.jsonl` (mode
 0600): id, time, session/agent/provider/model/variant, token counts and cost — never prompt or
-message text. `harness usage ingest|report|quota` reads it, and every `models route` row carries
-`provider`/`quota`/`quota_note`. Limits live in `harness/data/provider-limits.json` with source
+message text. `harness usage ingest|report|quota` reads it. Limits live in `harness/data/provider-limits.json` with source
 and date; unknown providers get no invented numeric limit. The plugin fires one best-effort
-sync+ingest on the first `context` hook per session and ingests before `models_route` answers.
+sync+ingest on the first `context` hook per session and ingests before any model status is shown.
 
-## Model routing — one owner-chosen model, a reasoning variant per role
+## One model, inherited — no router
 
-`models.model` is the one `provider/model` the owner chose; when it is empty the router uses the one the session already runs on (`HARNESS_MODEL`, else `opencode.json`'s `model`), so a worker never runs a different model than the orchestrator. `models.routes.<role>.variant`
-selects `low`/`medium`/`high`/`max` for that role, so `harness models route` returns the same
-model with a different reasoning depth per job (explore low, general/test medium, plan/review/
-security high, panel-lead max). An explicit `models.routes.<role>.model` still overrides the
-model, and `route()` no longer drops it through the tier envelope: the old bug silently
-unpinned a strong model pinned to a cheap role. A manual pin that fails its probe is returned
-with `health: "failed"` and its reason — never replaced. The legacy tier router picks per role
-only when no model is configured anywhere.
-
-## Model council — variants of the owner's model, cross-checked
-
-`harness models council --topic T` seats 2-4 **reasoning variants of that model**
-(`panel-lead` max, `panel-peer` high, `panel-skeptic` medium, `panel-edge` low by default) and
-profiles every seat with tier, strengths, release date, context, health and a win/loss record.
-The orchestrator asks every seat the same question independently, passes the answers back as
-`answers`, and each seat scores the other seats' anonymized text in one score-only request
-(its own omitted, so self-voting is impossible). The tool refuses self-votes and unknown
-voters. There is no retirement or collusion rule on a fixed-model roster: a failed variant is
-reported, never swapped for a different model. History is keyed by `role|pin` and survives
-rebuilds (`.opencode/harness/council/<topic>.json`).
-
-Each round records a **verdict** (`round`, `role`, `pin`, `wins`, `ballots`, `voters`) — the
-seat the most ballots named — so the next stage acts on the decision instead of replaying the
-debate; a round where fewer than two seats voted is warned as one voice. Votes also feed the
-cross-topic per-pin ledger (`~/.harness/model-standing.json`, written by
-`models.record_standing`), which auto-mode routing still reads as two conservative bands and
-`models route`/`models_route` print as `council Wn/Ln`. Manual pins ignore the ledger, because
-the owner chose the model.
-
-Profiles come from the synced model cache: `_fetch_registry` now keeps `release_date`,
-`knowledge` and `status`, `classify` merges name evidence (`-vl-`/`mini`) into curated
-strengths without disturbing the curated order, exposes `released`/`deprecated`, deprecated
-models are excluded from the pool, and release date breaks ties only after health, tier,
-free/paid, role fit, benchmark grade, council standing and recent-gateway use — newer never
-overrides a verified capability match, and cost/context follow it.
-`models_route` (and `models route`) print every pin's strengths and release date, so the
-orchestrator can match a model's strong points to the job without opening JSON. In auto mode,
-a new panel seat is probed before it is accepted; a failed probe re-seats it, and a stale
-failed probe (any variant) is disqualified from a new pick.
+Harness does not pick a model per worker. The owner runs one model in opencode
+and every harness agent and subagent inherits it: agent files carry no `model:`
+line and the orchestrator never passes a `model` field. The live session row is
+the durable record of the choice (so a TUI switch wins); `models.model`,
+`HARNESS_MODEL` and `opencode.json` are fallbacks for a call with no session.
+The router — tier selection, per-role pins and variants, health probes,
+fallbacks, the variant council and the upstream panel — was removed with its
+config keys and tools (`models_route`, `panel_route`, `council`, `models
+route/check/panel/council`). `harness/models.py` now only resolves the session
+model and keeps the local `opencode models` + models.dev cache for
+`models status` / `list` / `sync`.
 
 ## Per-project pipeline stages
 
@@ -78,11 +48,11 @@ The orchestrator prompt no longer hard-codes one process. At task start it reads
 tool (`harness pipeline --json`), which resolves the effective plan from the nearest
 `.opencode/harness.jsonc`: the five semantic stages (triage, plan, build, verify, report) in
 order, each stage's `enabled`/`workers`/`optional`/`note`, the `plan_when` triggers, the plan
-stage's `council` policy and `max_spawns`. A project can disable a stage, swap its workers,
+stage's `max_spawns`. A project can disable a stage, swap its workers,
 narrow the planning triggers or lower the budget; partial overrides deep-merge with the
 defaults, unknown stage ids/fields/triggers are refused, and the change takes effect on the next task without reinstalling the agents. The prompt keeps the defaults as a fallback for
 clients where the tool is unavailable. The document also carries the effective model and its
-source (`models.model`, `HARNESS_MODEL`, `opencode.json`, or `auto (tier router)`), so the
+source (`session`, `models.model`, `HARNESS_MODEL` or `opencode.json`), so the
 sidebar Pipeline row reflects a model change;
 `harness pipeline --check` verifies every worker role resolves to an installed harness agent or
 an opencode builtin and exits 1 on a role that cannot spawn.
@@ -99,12 +69,18 @@ indexed as the literal `>-`, and its reference read now uses a normalized path b
 file through a temp + rename, so a crash cannot leave opencode a half-written prompt, and an
 unreadable bundled-agent set is refused instead of pruning every `harness-*.md`.
 
-MCP servers stay opencode-owned (`opencode mcp add|list|auth`); `harness mcp list|add|remove`
+MCP servers stay opencode-owned (`opencode mcp add|list|auth`); `harness mcp list|add|remove|prune`
 is the stable surface for agents. `list` reads project + global `opencode.json` directly
 (project wins) and prints env/header keys only; `add` delegates to opencode and narrows the
 config to 0600 when it carried a value; `remove` edits only the `mcp` value in place, keeping
-comments and unrelated keys, with an `opencode.json.bak` first. A best-effort `opencode
-reload` follows a change (`--no-reload` skips it).
+comments and unrelated keys, with an `opencode.json.bak` first; `prune` removes local entries
+whose command no longer resolves (disabled entries kept, `--dry-run` previews). A best-effort
+`opencode reload` follows a change (`--no-reload` skips it). `harness agents
+list|status|install|uninstall` manages only `harness-*.md` files, `harness skills remove NAME`
+deletes one skill inside a store harness already reads, and `harness plugin status` compares
+installed bytes with this build. All of it is also one native `manage` tool in-session
+(`area: mcp|plugin|agents|skills`), which previews a destructive verb until `confirm: true`.
+Every one of these paths is deterministic: no model request, no probe, no worker.
 
 ## Secret Broker Wave 2 — `secret_exec`
 
@@ -130,6 +106,28 @@ grants file is refused whole. Config is user-only: `"secrets": {"enabled": true,
 "exec_enabled": true}` in `~/.harness/harness.jsonc`; the tool is registered only when both
 are on.
 
+## Context-safe memory and token-free management
+
+`memory_recall` no longer re-answers the session. It keeps a per-session record
+of asked questions and fact lines it already returned: a repeat (or a narrower
+subset of an earlier query) is refused with a one-line note, and a different
+query returns only new fact lines. The session "context" hook also hands the
+recall state the message history, so a fact whose text already appears in the
+session's own messages (an earlier recall, the compaction brief, a file just
+read) is filtered out instead of paid for twice. The prompt states the same
+rule — if the fact is in the conversation, a worker summary, or a file just
+read, use it and skip the recall. This matches opencode v2's own compaction
+model: harness enriches the native compaction request rather than keeping a
+second memory.
+
+Management is deterministic and costs no model request: `harness mcp prune`
+removes local MCP entries whose command no longer resolves (disabled entries
+kept, `--dry-run`), `harness agents list|status|install|uninstall` manages only
+`harness-*.md`, `harness skills remove NAME` deletes one skill inside a known
+store, and `harness plugin status` reports stale/missing bytes. The same
+operations are one native `manage` tool in-session (`area: mcp|plugin|agents|
+skills`), previewing any destructive verb until `confirm: true`.
+
 ## Current state (2026-09-27)
 
 **Todos have a home again, and it is the harness's.** opencode 2.0.14 ships no todo tool and writes
@@ -151,14 +149,14 @@ capture:
 harness · 2 expanded
 ```
 
-**The panel opens several rows at once, and the Todo row opens itself.** `open` became a list of row
+**The panel opens several rows at once.** `open` became a list of row
 ids (verified by clicking a real row over the pty: Models and Todo both `▾`, footer `2 expanded`).
-The Todo row auto-expands whenever its list appears or changes; a manual collapse sticks until then.
+A manual expansion sticks until the user collapses it.
 When the list is the project's rather than this session's, the value says so (`2 items · project`)
 rather than passing off another session's plan as this one's.
 
 **Workers are visible.** A `Workers` row reads the `workers` table out of the same `sessions.db`
-— project-wide. The headless spawn pool is retired; live workers are opencode `task` children. The value is the live
+— project-wide. The headless spawn pool is retired; live workers are opencode `subagent` children. The value is the live
 occupancy (`1 active` / `idle` / `none`), from a `count(*)`, and the details are the newest rows with
 their age (`◐ map-auth · running 3m`). It deliberately does not re-derive `stale`: that rule is
 `doctor`'s (`budgets.worker_timeout_s` × 2), and a second copy would drift from it.
@@ -178,7 +176,7 @@ lifetime total. And the orchestrator could only spawn opencode's built-in `gener
 because nothing else was registered: `opencode.json` now ships `explore`, `librarian`,
 `plan-consultant`, `plan-reviewer`, `code-reviewer`, `test-engineer`, `security-auditor`
 (`mode: subagent`, an own prompt each, edit-denied except the test engineer, `task: deny` so depth
-stays 1) and the orchestrator prompt routes by `subagent_type` (the retired Python RLM path used to
+stays 1) and the orchestrator prompt routes by `agent` (the retired Python RLM path used to
 give each of those kinds its own brief too, instead of one generic worker prompt).
 
 **Models populates now.** The walk was inside the once-per-session slow scan, reading a message
@@ -234,7 +232,7 @@ with a reason a human can act on. Applied to the live
 **RLM retired.** Workers used to run in a headless pool sized by `budgets.max_parallel`, reaching a
 terminal status on every path (`done|error|timeout|stale`), posting once to a delivered-once
 mailbox and writing `workers/<id>/result.md` (verified live and hermetically end to end at the
-time). Live sessions route subagents through opencode's native `task` tool instead; the `workers`
+time). Live sessions route subagents through opencode's native `subagent` tool instead; the `workers`
 table and its terminal-state readers remain behind `harness doctor` and the sidebar. See
 `docs/rlm.md`.
 
@@ -272,7 +270,7 @@ a worker with an unknown kind (the headless spawn path has since been retired).
 ## Verify
 
 ```bash
-HARNESS_MOCK=1 python -m pytest -q          # 170
+HARNESS_MOCK=1 python -m pytest -q          # 381 passed (7 skip without bun)
 sqlite3 .opencode/harness/sessions.db "select session,status,text from todos order by id desc limit 5"
 python -m harness doctor --verbose          # plugin, memory, workers, permission policy
 python -m harness memory show               # current MEMORY.md

@@ -20,8 +20,8 @@ NODE = shutil.which("node")
 # leaves a stale count behind (the suite skipped without bun and drifted).
 ALL_TOOLS = [
     "skills_list", "skill_view", "memory_recall", "models_status",
-    "models_route", "pipeline", "panel_route", "council", "risk_check",
-    "secret_exec", "todowrite", "todoread", "wait"]
+    "pipeline", "risk_check",
+    "secret_exec", "manage", "todowrite", "todoread"]
 
 # Loads the plugin exactly like opencode's plugin host does (default export +
 # setup(ctx)) against a recording stub context, then exercises the executors.
@@ -272,6 +272,21 @@ out.recallMiss = await call("memory_recall", { query: "zebra" })
 out.recallNoTerms = await call("memory_recall", { query: "a b" })
 out.recallEmpty = await call("memory_recall", {})
 out.recallNull = await call("memory_recall", { query: null })
+
+// A fact already visible in this session's messages is not recalled again;
+// an unrelated fact still is.
+{
+  const ctxHook = s.hooks["session:context"]
+  out.recallCtxHook = typeof ctxHook
+  if (ctxHook) {
+    await ctxHook({ sessionID: "ses_ctx", messages: [
+      { role: "user", content: "we already covered: unrelated fact about socks" },
+    ] })
+    const rt: any = s.tools.find((t: any) => t.name === "memory_recall")
+    out.recallInContext = String((await rt.execute({ query: "socks" }, { sessionID: "ses_ctx" }))?.content ?? "")
+    out.recallNotInContext = String((await rt.execute({ query: "codemode" }, { sessionID: "ses_ctx" }))?.content ?? "")
+  }
+}
 
 out.viewBuiltin = await call("skill_view", { id: "opencode" })
 out.viewByname = await call("skill_view", { id: "OpenCode" })
@@ -764,11 +779,13 @@ def test_plugin_condense_keeps_error_lines_and_budgets_by_command():
 
 def test_plugin_worker_rows_track_subagent_calls():
     """Every model tool call runs through the one Tool.execute dispatch, so
-    `execute.before` on a subagent call INSERTs the queued worker row and the
-    same call's `execute.after` marks it done/error. Both tool names match
-    (live `subagent` plus the legacy `task` alias); only queued/running rows
-    transition so a terminal row is never clobbered; the before hook has its
-    own guard block so losing it costs only the queued rows, never condensing.
+    `execute.before` on a subagent call INSERTs the queued worker row, and the
+    call's `execute.after` records the child sessionID. opencode 2.3 subagents
+    are background, so the row stays running until that child reports idle;
+    both tool names match (live `subagent` plus the legacy `task` alias); only
+    queued/running rows transition so a terminal row is never clobbered; the
+    before hook has its own guard block so losing it costs only the queued
+    rows, never condensing.
     """
     from harness.cli import _plugin_files
     text = Path(_plugin_files()[0]).read_text()
@@ -777,6 +794,9 @@ def test_plugin_worker_rows_track_subagent_calls():
     assert "async function workerStarted" in text and "async function workerFinished" in text
     assert "INSERT OR IGNORE INTO workers(id,session,name,category,model,status,cost,updated)" in text
     assert "UPDATE workers SET status=?, updated=? WHERE id=? AND status IN ('queued','running')" in text
+    assert "function childSessionId(event: Rec): string" in text
+    assert "ctx.session.wait({ sessionID: child })" in text, "background child owns the terminal row"
+    assert "UPDATE workers SET status='running', child=?, updated=?" in text
     assert "worker hook failed" in text
 
 
@@ -787,13 +807,15 @@ def test_plugin_worker_sweep_retires_stale_rows():
     queued/running past budgets.worker_timeout_s to `timeout`: the terminal
     state the old pool wrote (TERMINAL in harness/rlm.py), never `stale`
     (that stays `harness doctor`'s computed rule). `updated` is kept so the
-    panel keeps the stuck age, and terminal rows never match.
+    panel keeps the stuck age, and terminal rows never match. A row watching
+    a background child is excluded: `updated` is its launch time, not a
+    heartbeat, so a long child must not be retired mid-flight.
     """
     srv = _srv_text()
     assert "const WORKER_TIMEOUT_DEFAULT_S = 600" in srv, "default parity with rlm.worker_timeout"
     assert "function sweepStaleWorkers(db: any, timeoutS: number): void" in srv
     sweep = srv[srv.index("function sweepStaleWorkers"):srv.index("function workerName")]
-    assert "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND updated < ?" in sweep
+    assert "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND (child IS NULL OR child='') AND updated < ?" in sweep
     assert "Math.floor(Date.now() / 1000) - gap" in sweep, "epoch seconds, like the row writers"
     assert "updated=?" not in sweep and "updated = ?" not in sweep, "the flip keeps the stuck age"
     assert "if (gap <= 0) return" in sweep, "a non-positive timeout retires nothing"
@@ -806,8 +828,9 @@ def test_plugin_worker_sweep_retires_stale_rows():
     # the config layer is shared with the skill-nudge flag, so the return
     # shape carries one extra field — the worker fields themselves are pinned above.
     assert "return { enabled, maxFacts, capLines, workerTimeoutS, skillNudge }" in srv
-    # both touches reconcile, and the fresh row lands first so it is never swept.
-    assert srv.count("sweepStaleWorkers(db, (await memoryConfig(projectDir)).workerTimeoutS)") == 2
+    # both touches reconcile (finish, child launch) plus the start path, and
+    # the fresh row lands first so it is never swept.
+    assert srv.count("sweepStaleWorkers(db, (await memoryConfig(projectDir)).workerTimeoutS)") == 3
     started = srv[srv.index("async function workerStarted"):srv.index("async function workerFinished")]
     assert started.index("INSERT OR IGNORE INTO workers") < started.index("sweepStaleWorkers")
     # `timeout` is terminal in the old pool too, so the flip leaves the pool.
@@ -890,8 +913,9 @@ def test_plugin_worker_finished_writes_memory_note():
     dupe-checked (a repeat fire writes the identical text, which the writer
     drops). Best-effort: the worker row above is the record."""
     srv = _srv_text()
-    body = srv[srv.index("async function workerFinished"):srv.index("const HarnessPlugin")]
-    assert 'event?.status === "error" ? "blocked" : "done"' in body, "error→blocked, success→done"
+    body = srv[srv.index("async function finishWorkerRow"):srv.index("async function workerFinished")]
+    assert 'const noteStatus = status === "error" ? "blocked" : "done"' in body, "error→blocked, success→done"
+    assert "await finishWorkerRow(projectDir, id" in srv, "workerFinished routes through the note writer"
     assert "SELECT name, session FROM workers WHERE id=?" in body
     assert "worker ${wname" in body and '? "finished" : "errored"' in body
     assert "if (note && !memSecret(note))" in body, "secret pre-check before the write"
@@ -1171,7 +1195,7 @@ def test_tui_models_rows_are_computed_on_every_load():
     assert "`${name} · ${e.steps} step" in tui, "step rows carry the full model id"
     assert "cut(name, 18)" not in tui, "no pre-truncation on step rows"
     assert "padEnd(18)" not in tui, "space-between owns the alignment, not table padding"
-    scan = tui[tui.index("const scanModels = (data_: Rec): void => {"):tui.index("const liveWaits = ")]
+    scan = tui[tui.index("const scanModels = (data_: Rec): void => {"):tui.index("const load = async")]
     assert "shortModel" not in scan, "step rows group and render the full model id"
     assert "splitModel(modelId(m?.model) || data.model)[1]" in scan, (
         "grouping key is the full model part (provider prefix stripped, never cut)"
@@ -1235,7 +1259,7 @@ def test_tui_todo_row_reads_the_harness_space_without_auto_expanding():
 
     It deliberately does NOT open itself: opencode ships its own todo UI, and
     two expanded lists at once were the reported bug. The count is shown until
-    the user opens the row; only the waits countdown still auto-expands.
+    the user opens the row.
     """
     from harness.cli import _plugin_files
     tui = Path(_plugin_files()[1]).read_text()
@@ -1257,24 +1281,25 @@ def test_tui_todo_row_reads_the_harness_space_without_auto_expanding():
     # no auto-expand: opencode's own todo row is the one that opens
     assert 'open.add("todo")' not in tui
     assert "if (todoSig !== (d.todoSig ?? \"\")) {" not in tui
-    # the waits countdown is not a duplicate plan, so it still opens itself
-    assert 'open.add("waits")' in tui
 
     # several rows may be open, so the footer reports how many
     assert "${openCount()} expanded" in tui
 
 
-def test_models_route_answers_with_working_free_and_the_dispatch_field():
-    """The tool the orchestrator gates a wave on must be explicit about the
-    three things the routing turns on: which pins work, which are free, and
-    which field carries the pin into the subagent call."""
+def test_plugin_has_no_model_routing_or_council_tools():
+    """Model choice is opencode's; the plugin must not route it.
+
+    A `models_route`/`panel_route`/`council` tool would re-introduce per-role
+    pins the owner did not ask for. Only model awareness (`models_status`)
+    remains, and no dispatch carries a `model` field.
+    """
     from harness.cli import _plugin_files
     text = Path(_plugin_files()[0]).read_text()
-    assert "Pass each pin as the `model` field of its subagent call." in text
-    assert "NOT WORKING" in text and "unchecked" in text
-    assert "whether the last probe" in text
-    # an unchecked role must be probed, not dispatched on faith
-    assert "call models_route with these roles and check=true" in text
+    for gone in ('"models_route"', '"panel_route"', '"council"'):
+        assert gone not in text, gone
+    assert '"models_status"' in text
+    assert "model#variant" not in text
+    assert "Pass each pin as the `model` field" not in text
 
 
 def test_tui_memory_row_digests_facts_by_kind():
@@ -1373,6 +1398,11 @@ def test_plugin_features(tmp_path):
     assert "socks" not in out["recallHit"], out["recallHit"]
     for key in ("recallMiss", "recallNoTerms", "recallEmpty", "recallNull"):
         assert out[key] == "(nothing recalled — verify from the transcript instead)", (key, out[key])
+    # a fact the session's own messages already carry is not recalled again,
+    # while a fact the transcript does not hold still comes back
+    assert out["recallCtxHook"] == "function", out["recallCtxHook"]
+    assert out["recallInContext"].startswith("(no new facts"), out["recallInContext"]
+    assert "codemode false" in out["recallNotInContext"], out["recallNotInContext"]
 
     # skill_view: virtual builtin bodies, both id and name, clear misses
     assert out["viewBuiltin"] == "BUILTIN BODY"
@@ -1477,119 +1507,6 @@ def test_plugin_setup_registers_through_ctx(tmp_path):
     assert out["views"]["noId"]["ok"] is True and "needs an id" in out["views"]["noId"]["text"]
     # condensing shrinks oversized success output and leaves errors untouched
     assert out["condensed"] == [True, True]
-
-
-# The `wait` tool contract, driven live: registered via ctx as a direct tool,
-# bad input answers immediately (no record, no sleep), a 1s expiry sleeps then
-# clears its row and nudges with the label, and the 600s cap is proven without
-# a 600s sleep by parking the timer and reading the stored deadline mid-flight.
-WAIT = r"""
-const file = process.argv[2]
-const dir = process.argv[3]
-const plug: any = (await import(file)).default
-import { Database } from "bun:sqlite"
-import { join } from "node:path"
-
-const fail = (m: string): never => { throw new Error(m) }
-
-const tools: any[] = []
-const ctx: any = {
-  location: { directory: dir },
-  options: {},
-  skill: {
-    list: async () => [],
-    transform: async (cb: any) => { await cb({ list: () => [], add: (_s: any) => {} }) },
-  },
-  tool: {
-    transform: async (cb: any) => { await cb({ add: (t: any) => tools.push(t) }) },
-    hook: async () => {},
-  },
-  session: { hook: async () => {} },
-}
-await plug.setup(ctx)
-const byName: any = Object.fromEntries(tools.map((t: any) => [t.name, t]))
-if (!byName.wait) fail(`wait not registered; got [${tools.map((t: any) => t.name)}]`)
-if (byName.wait.options?.codemode !== false) fail("wait must be a direct tool (codemode:false)")
-
-const out: any = { registered: true }
-const text = async (input: any): Promise<string> => String((await byName.wait.execute(input, {})).content ?? "")
-
-// bad input answers immediately: no record, no sleep
-const tBad = Date.now()
-out.noInput = await text({})
-out.noTimeout = await text({ label: "x" })
-out.zeroTimeout = await text({ label: "x", timeout_s: 0 })
-out.emptyLabel = await text({ label: "   ", timeout_s: 5 })
-out.badElapsedMs = Date.now() - tBad
-
-// a real expiry sleeps, clears its row, and nudges with the label
-const tExp = Date.now()
-out.expiry = await text({ label: "smoke label", timeout_s: 1, hint: "the fake job" })
-out.expiryElapsedMs = Date.now() - tExp
-{
-  const db = new Database(join(dir, ".opencode", "harness", "sessions.db"))
-  try {
-    const rows = db.query("SELECT count(*) AS n FROM waits").all() as any[]
-    out.rowCleaned = Number(rows[0]?.n ?? -1) === 0
-  } finally {
-    db.close()
-  }
-}
-
-// the cap without the wait: park the timer, read the stored deadline mid-flight
-const realSetTimeout = setTimeout
-let captured: any = null
-;(globalThis as any).setTimeout = (fn: any, ms: number) => { captured = { fn, ms }; return 0 as any }
-const t0 = Date.now()
-const pending = byName.wait.execute({ label: "cap probe", timeout_s: 9999 }, {})
-await new Promise((r) => realSetTimeout(r, 300))
-{
-  const db = new Database(join(dir, ".opencode", "harness", "sessions.db"))
-  try {
-    const rows = db.query("SELECT label, deadline FROM waits").all() as any[]
-    out.capRows = rows.length
-    out.capLabel = String(rows[0]?.label ?? "")
-    out.capDeadlineSkewMs = Math.abs(Number(rows[0]?.deadline ?? 0) - (t0 + 600_000))
-  } finally {
-    db.close()
-  }
-}
-if (!captured) fail("sleep never scheduled")
-out.capSleptMs = captured.ms
-;(globalThis as any).setTimeout = realSetTimeout
-captured.fn()
-out.capText = String((await pending).content ?? "")
-
-console.log(JSON.stringify(out))
-"""
-
-
-@pytest.mark.skipif(BUN is None, reason="bun is not installed")
-def test_wait_tool_contract(tmp_path):
-    from harness.cli import _plugin_files
-    script = tmp_path / "wait.ts"
-    script.write_text(WAIT)
-    proj = tmp_path / "proj"
-    proj.mkdir()
-    r = subprocess.run([BUN, "run", str(script), _plugin_files()[0], str(proj)],
-                       capture_output=True, text=True, timeout=60, cwd=str(REPO_ROOT))
-    assert r.returncode == 0, r.stderr[-2000:]
-    out = json.loads(r.stdout.strip().splitlines()[-1])
-
-    assert out["registered"] is True
-    # validation answers at once (four bad calls, no sleep anywhere)
-    for key in ("noInput", "noTimeout", "zeroTimeout", "emptyLabel"):
-        assert "wait needs" in out[key], (key, out[key])
-    assert out["badElapsedMs"] < 1500, out["badElapsedMs"]
-    # a real expiry sleeps (~1s), clears its countdown row, and nudges the label
-    assert "smoke label" in out["expiry"] and "expired after 1s" in out["expiry"], out["expiry"]
-    assert 800 <= out["expiryElapsedMs"] < 10000, out["expiryElapsedMs"]
-    assert out["rowCleaned"] is True
-    # timeout_s=9999 clamps to the +600s cap: one stored row, exact sleep, nudge
-    assert out["capRows"] == 1 and out["capLabel"] == "cap probe", out
-    assert out["capDeadlineSkewMs"] < 15000, out["capDeadlineSkewMs"]
-    assert out["capSleptMs"] == 600000, out["capSleptMs"]
-    assert "cap probe" in out["capText"] and "after 600s" in out["capText"], out["capText"]
 
 
 def test_plugin_install_idempotent(tmp_path, monkeypatch):
@@ -1743,7 +1660,7 @@ def test_tui_window_value_shows_tokens_per_sec():
     assert "` · ${rate}`" not in text, "no rate suffix on Models step rows"
     assert "`tok/s · —/s`" not in text, "no rate-only Models row either"
     assert "`${name} · ${e.steps} step" in text, "rows are back to name · N steps"
-    scan = text[text.index("const scanModels = (data_: Rec): void => {"):text.index("const liveWaits = ")]
+    scan = text[text.index("const scanModels = (data_: Rec): void => {"):text.index("const load = async")]
     assert "turnRate(lastTurn(mine))" in scan, "this session's last turn, like the Window number itself"
     assert "msgSpan" not in scan and "modelRate" not in scan and "firstTs" not in scan
     assert "{ steps: 0, cost: 0 }" in scan, "model groups keep steps+cost only — the rate left them"
@@ -2007,7 +1924,7 @@ def test_tui_panel_shows_only_thoughtful_accurate_rows():
 
 
 def test_tui_usage_counts_subagent_sessions():
-    """`session.get(sid)` returns ONE Session.Info — the `task` tool's children
+    """`session.get(sid)` returns ONE Session.Info — the `subagent` tool's children
     run as separate opencode sessions with their own `tokens`/`cost` rows, so
     the Tokens row, the Models steps and the footer chip all under-reported
     everything the workers spent ("the token stats do not account for the
@@ -2295,28 +2212,6 @@ def test_plugin_skill_roots_project_overlay():
     seeds = srv[srv.index("async function seedSkills"):srv.index("async function readSkill")]
     assert "const seen = new Set<string>()" in seeds
     assert "if (seen.has(name)) continue" in seeds, "first root wins: the overlay shadows package data"
-
-
-def test_plugin_wait_writes_total_ms_with_migration_fallback():
-    """The Waits bar needs the full countdown length, not just the deadline.
-
-    recordWait carries `total_ms` (elapsed/total share is deadline-anchored:
-    0% at record time, 100% at deadline), old DBs gain the column through a
-    best-effort ADD COLUMN migration that never fails, and a raced/failed
-    migration still lands label+deadline — the row then reads back without a
-    total and the TUI keeps its plain text form.
-    """
-    srv = _srv_text()
-    assert "async function recordWait(projectDir: string, id: string, label: string, deadline: number, totalMs = 0)" in srv
-    assert "CREATE TABLE IF NOT EXISTS waits(id TEXT PRIMARY KEY, label TEXT, deadline INTEGER, total_ms INTEGER)" in srv
-    assert "ALTER TABLE waits ADD COLUMN total_ms INTEGER" in srv, "old DBs migrate, never fail"
-    assert "INSERT OR REPLACE INTO waits(id, label, deadline, total_ms) VALUES(?,?,?,?)" in srv
-    assert srv.count("INSERT OR REPLACE INTO waits(id, label, deadline) VALUES(?,?,?)") >= 2, (
-        "zero-total write plus the migration-failure fallback both land label+deadline"
-    )
-    assert "await recordWait(directory, id, label, deadline, secs * 1000)" in srv, (
-        "the wait tool passes the full countdown length, not just the deadline"
-    )
 
 
 def _skill_src():

@@ -210,6 +210,41 @@ def _body(target: Path) -> str:
             "for the rest]")
 
 
+def remove(project_root: Path, cfg: dict, name: str, global_: bool = False,
+           dry_run: bool = False) -> dict:
+    """Delete ONE installed skill directory, safely scoped.
+
+    Only a directory under a root this install already reads may be removed,
+    so a crafted `name` can never delete an arbitrary path. `global_` limits
+    the match to opencode's user skill store. Missing names are reported, not
+    silently treated as success.
+    """
+    import shutil
+    from .config import user_dir
+    root = Path(project_root).resolve()
+    rows = scan(root, cfg)
+    row = next((r for r in rows if r["name"] == name), None)
+    if row is None:
+        return {"ok": False, "reason": f"no skill named {name!r}"}
+    target = Path(row["path"]).parent.resolve()
+    allowed = [p.resolve() for _, p, _ in skill_roots(root, cfg)]
+    if global_:
+        # Both stores a global install reads: opencode's own skills dir and the
+        # harness seed dir. Filtering to opencode's alone made every bundled
+        # seed unremovable (`--global ponytail` -> "outside the skill store").
+        stores = {(opencode_config_dir() / "skills").resolve(),
+                  (user_dir() / "skills").resolve()}
+        allowed = [p for p in allowed if p in stores]
+    if not any(target == base or target.is_relative_to(base) for base in allowed):
+        return {"ok": False,
+                "reason": f"{target} is outside the skill store for this scope"}
+    if target == root or target == Path.home():
+        return {"ok": False, "reason": "refusing to delete a skill root"}
+    if not dry_run:
+        shutil.rmtree(target)
+    return {"ok": True, "path": str(target), "dry_run": dry_run}
+
+
 def view(project_root: Path, cfg: dict, name: str, subpath: str = "") -> str:
     items = scan(project_root, cfg)
     for s in items:

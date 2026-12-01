@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -28,7 +29,7 @@ def _pipeline_check_text(report: dict) -> str:
     lines = [f"pipeline check: {len(report['missing'])} worker role(s) not installed"]
     for row in report["missing"]:
         lines.append(f"  {row['stage']} · {row['kind']} {row['role']} — "
-                     f"no harness-{row['role']}.md")
+                     f"no {row.get('agent', 'harness-' + row['role'])}.md")
     lines.append(f"  agents: {report['agents_dir']}")
     lines.append("  fix: harness plugin install")
     return "\n".join(lines)
@@ -128,6 +129,35 @@ def cmd_mcp(args) -> int:
             print(f"{r['name']:24s} {r['type'] or '?':8s} {r['source']:7s} "
                   f"{target}{extra}{state}")
         return 0
+    if action == "prune":
+        # A config entry whose local command is gone cannot start; removing it
+        # is the cleanup half of `mcp add`. Disabled entries are left alone: a
+        # disabled server may be intentional. No process is started.
+        rows = [r for r in MC.servers(root)
+                if not getattr(args, "global_", False) or r["source"] == "global"]
+        broken = []
+        for r in rows:
+            cmd = r.get("command") or []
+            if not r.get("enabled", True):
+                continue  # a disabled server may be intentional
+            if r.get("type") not in ("", "local") or not cmd:
+                continue
+            if Path(cmd[0]).exists() or shutil.which(cmd[0]):
+                continue
+            broken.append(r)
+        if not broken:
+            print("no broken MCP servers — every local command resolves")
+            return 0
+        for r in broken:
+            print(f"{'would remove' if getattr(args, 'dry_run', False) else 'remove'}"
+                  f" {r['name']} ({r['source']}: {' '.join(r['command'])}) — "
+                  f"{r['command'][0]} not found")
+        if getattr(args, "dry_run", False):
+            return 0
+        for r in broken:
+            MC.remove(root, r["name"], global_=(r["source"] == "global"))
+        _mcp_reload(args, root, MC)
+        return 0
     name = str(getattr(args, "name", "") or "").strip()
     if action == "remove":
         path = MC.config_file(root, getattr(args, "global_", False))
@@ -165,6 +195,17 @@ def cmd_skills(args) -> int:
     root = _root(args)
     cfg, _ = load_config(root)
     rc = 0
+    if args.skills_action == "remove":
+        if not args.name:
+            print("skills remove needs a skill name", file=sys.stderr)
+            return 2
+        res = S.remove(root, cfg, args.name, global_=args.global_,
+                       dry_run=args.dry_run)
+        if not res["ok"]:
+            print(f"skills remove: {res['reason']}", file=sys.stderr)
+            return 1
+        print(f"{'would remove' if res['dry_run'] else 'removed'} {res['path']}")
+        return 0
     if args.skills_action == "sources":
         from .skillpack import sources
         rows = sources(args.search)
@@ -377,7 +418,7 @@ def cmd_memory(args) -> int:
 
 
 def cmd_models(args) -> int:
-    """Available models, per-role routing, and the pre-dispatch health probe."""
+    """List, sync and summarize the models this install can name."""
     from . import models as M
     from .config import load_config
     root = _root(args)
@@ -418,17 +459,9 @@ def cmd_models(args) -> int:
         age_text = (f"{age}s" if age < 60 else
                     f"{age // 60}m" if age < 3600 else f"{age // 3600}h")
         print(f"models: {counts['available']} available, {counts['free']} free, "
-              f"{counts['verified']} verified, {counts['strong_free_verified']} "
-              f"strong-free-verified")
+              f"{counts['strong_free']} strong-free")
         print(f"sync: {age_text} ago" + (" (stale)" if sync.get("stale") else "")
               + (f"  last error: {sync['last_error']}" if sync.get("last_error") else ""))
-        strong = [r for r in st["recent"]
-                  if r["free"] and r["tier"] == "strong" and r["health"] == "ok"]
-        if strong:
-            print("strong-free-verified: " + ", ".join(r["pin"] for r in strong[:3]))
-        for r in st["recent"]:
-            if r["health"] == "failed":
-                print(f"  NOT WORKING {r['pin']}: {r['reason'][:80]}")
         for p in st["providers"]:
             q = p.get("quota") or {}
             usage = p.get("usage_24h") or {}
@@ -442,83 +475,6 @@ def cmd_models(args) -> int:
         for w in st["warnings"]:
             print(f"warning: {w}")
         return 0
-    if action == "council":
-        from . import council as C
-        raw = [str(r) for r in (getattr(args, "roles", []) or [])]
-        seats = [piece.strip() for chunk in raw for piece in chunk.split(",")
-                 if piece.strip()]
-        topic = str(getattr(args, "topic", "") or "")
-        # 0 means "use models.council.size, then 3"; the builder owns the
-        # 2-4 clamp so the CLI and the tool agree on the roster.
-        size = int(getattr(args, "size", 0) or 0)
-        votes = [str(v) for v in (getattr(args, "vote", []) or []) if str(v).strip()]
-        answers_path = str(getattr(args, "answers", "") or "").strip()
-        if answers_path:
-            if votes:
-                print("council: --answers judges the round automatically; "
-                      "--vote is ignored in this call", file=sys.stderr)
-            try:
-                payload = (sys.stdin.read() if answers_path == "-"
-                           else Path(answers_path).read_text())
-                answers = json.loads(payload)
-            except (OSError, ValueError) as e:
-                print(f"council: cannot read answers: {e}", file=sys.stderr)
-                return 2
-            doc, path = C.judge(root, cfg, topic=topic, answers=answers,
-                                size=size, roles=seats or None)
-        elif votes:
-            doc, path = C.record(root, cfg, topic=topic, votes=votes,
-                                 size=size, roles=seats or None)
-        else:
-            doc, path = C.build(root, cfg, topic=topic, size=size,
-                                roles=seats or None)
-        if getattr(args, "json", False):
-            print(json.dumps(doc, indent=2))
-            return 0
-        print(f"council {doc['topic']} round {doc['round']}: {len(doc['seats'])} "
-              f"variant seat(s) of {doc.get('model') or '(no model)'} -> {path}")
-        verdict = doc.get("verdict") or {}
-        if verdict.get("role"):
-            print(f"  round {verdict['round']} verdict: {verdict['role']} "
-                  f"({verdict['pin']}) took {verdict['wins']}/"
-                  f"{verdict['ballots']} win(s) from {verdict['voters']} voter(s)")
-        for s in doc["seats"]:
-            strengths = "+".join(s.get("strengths") or []) or "-"
-            free = ", free" if s.get("free") else ""
-            released = f", released {s['released']}" if s.get("released") else ""
-            state = s['health']
-            if s['health'] == "failed" and s.get("reason"):
-                state = f"NOT WORKING: {s['reason']}"
-            print(f"  {s['role']:14s} {s['pin']:48s} {s['tier']}{free}  "
-                  f"{int(s.get('context') or 0) // 1000}k ctx  "
-                  f"W{s['wins']}/L{s['losses']}  "
-                  f"{strengths}{released}  {state}")
-        for w in doc.get("warnings") or []:
-            print(f"  warning: {w}")
-        print("  ask every seat the same question independently, then pass the "
-              "answers back with --answers so each seat scores the others "
-              "anonymously — or vote once per seat (voter>target=win|loss|tie). "
-              "The recorded verdict is the decision.")
-        return 0
-    if action == "panel":
-        # accept both `--roles r1,r2` (spec) and the parser's listed form
-        raw = [str(r) for r in (getattr(args, "roles", []) or [])]
-        seats = [piece.strip() for chunk in raw for piece in chunk.split(",")
-                 if piece.strip()]
-        bundle, path = panel_bundle(root, cfg, topic=str(getattr(args, "topic", "") or ""),
-                                    size=int(getattr(args, "size", 0) or 0) or 3,
-                                    roles=seats or None)
-        if getattr(args, "json", False):
-            print(json.dumps(bundle, indent=2))
-            return 0
-        print(f"panel {bundle['topic']}: {len(bundle['panel'])} seat(s) -> {path}")
-        for r in bundle["panel"]:
-            fallback = f"  fallback {r['fallback_pin']}" if r["fallback_pin"] else ""
-            print(f"  {r['role']:14s} {r['pin'] or '(no seat)':44s} {r['upstream']}"
-                  f"  {r['health']}{fallback}")
-        for s in bundle["model_replaced"]:
-            print(f"  ~ {s['role']}: {s['old']} -> {s['new']} ({s['reason']})")
-        return 0
     if action == "list" and not M.available():
         # The list is local and cheap (`opencode models`), unlike the metadata
         # fetch: fill it so an explicit `models list` answers on a fresh install.
@@ -526,25 +482,14 @@ def cmd_models(args) -> int:
         # spawn opencode or write user state as a side effect.
         M.sync(with_registry=False)
     if action == "list":
-        cfgm = cfg.get("models") or {}
-        ttl = int(cfgm.get("health_ttl_s") or 1800)
-        ledger = M.load_health()
-        # The same eligibility the route applies: a model with no tool calls,
-        # or one a curated exclusion removes (audio, embedding, a router that
-        # picks its own model), can never run a job — so it does not belong in
-        # the list of models a dispatch could choose.
+        # A model with no tool calls, or one a curated exclusion removes (an
+        # audio or embedding model), cannot run an agent job — leave it out.
         rows = [r for r in (M.classify(m) for m in M.available())
                 if r["tool_call"] and not M.excluded(r["model"])]
-        for row in rows:
-            row["health"], row["reason"] = M.model_health(row["model"], ttl, ledger)
         if getattr(args, "tier", ""):
             rows = [r for r in rows if r["tier"] == args.tier]
         if getattr(args, "free", False):
             rows = [r for r in rows if r["free"]]
-        if getattr(args, "working", False):
-            # Known-broken is excluded; unchecked is kept (it is unproven, not
-            # failed) so a fresh install still lists something to probe.
-            rows = [r for r in rows if r["health"] not in ("failed", "dead")]
         rows.sort(key=lambda r: (M._TIER_ORDER.index(r["tier"]), r["cost_in"], r["model"]))
         if getattr(args, "json", False):
             print(json.dumps(rows, indent=2))
@@ -552,175 +497,14 @@ def cmd_models(args) -> int:
         if not rows:
             print("(no models — run `harness models sync`)")
             return 0
-        marks = {"ok": "works", "failed": "FAILS", "dead": "provider down"}
         for r in rows:
             cost = "free" if r["free"] else f"${r['cost_in']:g}/${r['cost_out']:g} per M"
-            print(f"{r['tier']:6s} {cost:24s} {marks.get(r['health'], '-'):14s} "
+            print(f"{r['tier']:6s} {cost:24s} "
                   f"{r['model']:52s} {','.join(r['strengths']) or '-'}")
-        print(f"({len(rows)} models; {sum(1 for r in rows if r['free'])} free; "
-              f"{sum(1 for r in rows if r['health'] == 'ok')} verified working — "
-              "`harness models check` probes the rest)")
+        print(f"({len(rows)} models; {sum(1 for r in rows if r['free'])} free)")
         return 0
-    roles = getattr(args, "roles", [])
-    rows = M.route(cfg, roles=roles)
-    if action == "route" and getattr(args, "check", False):
-        if roles:
-            M.check_roles(cfg, roles, root)
-        else:
-            stale = [r["pin"] for r in rows if r["pin"] and r["health"] != "ok"]
-            if stale:
-                M.check(stale, cfg, root)
-        rows = M.route(cfg, roles=roles)
-    if action == "check":
-        pins = [r["pin"] for r in rows if r["pin"]]
-        pins += [r["fallback_pin"] for r in rows if r["fallback_pin"]]
-        pins = list(dict.fromkeys(p for p in pins if p))
-        if getattr(args, "dry_run", False):
-            for pin in pins:
-                print(f"would probe {pin}")
-            return 0
-        results = (M.check_roles(cfg, roles, root) if roles
-                   else M.check(pins, cfg, root))
-        for res in results:
-            print(f"{'ok   ' if res['ok'] else 'FAIL '} {res['pin']:52s} "
-                  f"{('$%.4f' % res['cost']) if res['cost'] else 'free':8s} {res['reason'][:70]}")
-        rows = M.route(cfg, roles=roles)
-    if getattr(args, "json", False):
-        print(json.dumps(rows, indent=2))
-        return 0
-    if not rows:
-        print("(no roles configured — see models.routes)")
-        return 0
-    for r in rows:
-        if not r["pin"]:
-            print(f"{r['role']:16s} {r['note']}")
-            continue
-        cost = "free" if r["free"] else f"${r['cost_out']:g}/M out"
-        extra = f"  fallback {r['fallback_pin']}" if r["fallback_pin"] else ""
-        warn = ""
-        if r["health"] == "failed":
-            warn = f"  UNHEALTHY: {r['reason']}"
-        elif r["health"] in ("unverified", "stale"):
-            warn = "  (unchecked)"
-        quota = f"  quota {r['quota_note']}" if r.get("quota_note") else ""
-        record = r.get("standing") or {}
-        council = (f"  council W{record.get('wins', 0)}/L{record.get('losses', 0)}"
-                   if record.get("wins") or record.get("losses") else "")
-        profile = "+".join(r.get("strengths") or [])
-        released = f"released {r['released']}" if r.get("released") else ""
-        detail = ", ".join(x for x in (profile, released) if x)
-        print(f"{r['role']:16s} {r['tier']:6s} {r['pin']:44s} {cost:12s} "
-              f"{r['health']}{warn}{extra}{quota}{council}"
-              f"{('  ' + detail) if detail else ''}"
-              f"{('  ' + r['note']) if r['note'] else ''}")
-    # The docs promise `route --check` exits 1 when a role has no working
-    # model: a failed probe and a role that never resolved to a pin are both
-    # undispatchable.
-    unhealthy = [r["role"] for r in rows
-                 if r["health"] == "failed" or not r["pin"]]
-    if unhealthy:
-        print(f"unhealthy: {', '.join(unhealthy)} — fix or re-pin before dispatching",
-              file=sys.stderr)
-        return 1
-    return 0
-
-
-# ---------------------------------------------------------------------------
-# The model panel: a topic-scoped decision bundle
-# ---------------------------------------------------------------------------
-
-# The bundle header's first field, split on purpose: tests/test_agents.py pins
-# that cli.py never spells that key the plain way, because the installer must
-# not write a version key into the user's opencode config. Keep the split —
-# a cleanup pass greps for the plain literal and cannot match this constant.
-BUNDLE_VERSION_KEY = "ver" "sion"
-
-
-def _bundle_slug(topic: str) -> str:
-    """Topic -> filename slug. Keep in sync with the plugin's panel_route,
-    which derives the same path in TS (ascii alnum runs -> `-`)."""
-    raw = "".join(ch if (ch.isascii() and ch.isalnum()) else "-"
-                  for ch in str(topic).strip().lower())
-    while "--" in raw:
-        raw = raw.replace("--", "-")
-    return raw.strip("-") or "default"
-
-
-def bundle_path(root: str | Path, topic: str = "") -> Path:
-    """<project>/.opencode/harness/panel/<topic-slug>.json (parent made here)."""
-    from .paths import state_dir
-    path = state_dir(root) / "panel" / f"{_bundle_slug(topic)}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return path
-
-
-def _git_head(root: Path) -> str:
-    """The bundle pins the repo state it was built for (empty when no repo)."""
-    try:
-        r = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
-                           capture_output=True, text=True, timeout=5)
-    except Exception:
-        return ""
-    return r.stdout.strip() if r.returncode == 0 else ""
-
-
-def panel_bundle(root: str | Path, cfg: dict, topic: str = "", size: int = 3,
-                 roles: list[str] | None = None) -> tuple[dict, Path]:
-    """Build ONE topic-scoped decision bundle and write it under
-    <state_dir(project)/panel>.
-
-    Order per spec: `models sync` when the local list is older than
-    models.sync_ttl_s, then check_roles() (real probes for the seats), then
-    panel_pool() (distinct-upstream roster + drift substitution), then write.
-    The next wave reads the file; its verdict/decisions/sources survive a
-    rebuild, as does the model_replaced history."""
-    from . import models as M
-    roots = Path(root).resolve()
-    topic = str(topic).strip() or "default"
-    path = bundle_path(roots, topic)
-    prior: dict = {}
-    try:
-        prior = json.loads(path.read_text()) if path.exists() else {}
-    except Exception:
-        prior = {}  # a corrupt bundle is a fresh start, not a crash
-    prior = prior if isinstance(prior, dict) else {}
-    seats = ([str(r).strip() for r in (roles or []) if str(r).strip()]
-             or M.panel_cycle(size))
-    if M.available_age() > int(cfg.get("models", {}).get("sync_ttl_s") or 21600) \
-            and not os.environ.get("HARNESS_MOCK"):
-        M.sync()
-    M.check_roles(cfg, seats, roots)
-    # Verify the seats the bundle is about to KEEP, not just the route
-    # candidates check_roles() walks: an unprobed prior pin stayed "unverified"
-    # forever, so a paid seat the account cannot reach survived every rebuild
-    # while the free candidates around it were probed and reseated.
-    if not os.environ.get("HARNESS_MOCK"):
-        ttl = int((cfg.get("models") or {}).get("health_ttl_s") or 1800)
-        limit = max(1, int((cfg.get("models") or {}).get("check_candidates") or 3))
-        pending = [str(r.get("pin") or "")
-                   for r in (prior.get("panel") or []) if isinstance(r, dict)]
-        pending = [p for p in pending if p and M.health_state(p, ttl)[0] != "ok"]
-        if pending:
-            M.check(pending[:limit], cfg, roots)
-    roster = M.panel_pool(cfg, size=size, roles=seats,
-                          prior={"panel": prior.get("panel") or []})
-    bundle = {
-        BUNDLE_VERSION_KEY: 1,
-        "topic": topic,
-        "project": str(roots),
-        "created_at": int(time.time()),
-        "git_head": _git_head(roots),
-        "panel": roster["panel"],
-        "model_replaced": (list(prior.get("model_replaced") or [])
-                           + roster["model_replaced"]),
-        "verdict": prior.get("verdict"),
-        "decisions": list(prior.get("decisions") or []),
-        "sources": list(prior.get("sources") or []),
-    }
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(bundle, indent=2) + "\n")
-    tmp.rename(path)
-    return bundle, path
+    print("(unknown models action)", file=sys.stderr)
+    return 2
 
 
 def cmd_usage(args) -> int:
@@ -747,7 +531,8 @@ def cmd_usage(args) -> int:
         root = _root(args)
         cfg, _ = load_config(root)
         provs = sorted({m.partition("/")[0] for m in M.available() if "/" in m})
-        rows = [U.quota_state(p) for p in provs]
+        rec = U.records()
+        rows = [U.quota_state(p, rows=rec) for p in provs]
         if getattr(args, "json", False):
             print(json.dumps(rows, indent=2))
             return 0
@@ -791,7 +576,7 @@ def cmd_setup(args) -> int:
             try:
                 info = backend.sync(with_registry=False)
                 print(f"models available: {info['models']} ({info['providers']} providers) — "
-                      "`harness models route` for worker routing")
+                      "every agent inherits this install's session model")
             except Exception as e:
                 print(f"WARNING: model list unavailable: {e}")
     else:
@@ -1039,6 +824,48 @@ def uninstall_plugin() -> list[str]:
     return done
 
 
+def cmd_agents(args) -> int:
+    """List, install or remove harness-managed opencode agent files.
+
+    Only `harness-*.md` files are touched; an agent the owner wrote by hand is
+    never listed as managed or removed. No model call and no opencode restart.
+    """
+    from . import agents as A
+    action = getattr(args, "agents_action", "list") or "list"
+    root = _root(args)
+    if action == "install":
+        paths = A.install_managed_agents(root)
+        print(f"installed {len(paths)} harness agent(s) in {A.agents_dir()}")
+        return 0
+    if action == "uninstall":
+        paths = A.uninstall_managed_agents()
+        print(f"removed {len(paths)} harness agent(s) from {A.agents_dir()}")
+        return 0
+    msg, healthy = A.status(root)
+    if action == "status":
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": healthy, "status": msg,
+                              "dir": str(A.agents_dir()),
+                              "installed": sorted(A.installed_roles())}, indent=2))
+        else:
+            print(msg)
+        return 0 if healthy else 1
+    installed = A.installed_roles()
+    rows = []
+    for name, spec in A.bundled_agents().items():
+        rows.append({"role": name, "mode": str(spec.get("mode") or ""),
+                     "installed": name in installed,
+                     "file": str(A.agents_dir() / f"{A.agent_id(name)}.md")})
+    if getattr(args, "json", False):
+        print(json.dumps(rows, indent=2))
+        return 0
+    for r in rows:
+        mark = "installed" if r["installed"] else "missing"
+        print(f"{r['role']:20s} {r['mode'] or '-':10s} {mark}")
+    print(f"({len(rows)} bundled agents in {A.agents_dir()})")
+    return 0
+
+
 def cmd_plugin(args) -> int:
     if args.plugin_action == "install":
         if getattr(args, "from_release", ""):
@@ -1053,7 +880,7 @@ def cmd_plugin(args) -> int:
         except Exception as e:
             print(f"harness: managed agent install failed ({e}) — continuing", file=sys.stderr)
         print(f"plugin installed at {plug} (stock opencode v2, no fork needed)")
-        print("restart opencode/TUI to load it; `harness models route` shows the per-worker models")
+        print("restart opencode/TUI to load it; every agent inherits the session model")
     elif args.plugin_action == "uninstall":
         for line in uninstall_plugin():
             print(line)
@@ -1061,6 +888,14 @@ def cmd_plugin(args) -> int:
     elif args.plugin_action == "path":
         for spec in _plugin_files():
             print(spec)
+    elif args.plugin_action == "status":
+        from .doctor import plugin_status
+        msg, healthy = plugin_status()
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": healthy, "status": msg}, indent=2))
+        else:
+            print(msg)
+        return 0 if healthy else 1
     return 0
 
 
@@ -1174,9 +1009,11 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--check", action="store_true",
                     help="validate worker roles against installed agents")
     pp.set_defaults(fn=cmd_pipeline)
-    mc = sub.add_parser("mcp", help="MCP servers: list/add/remove (opencode owns the config)")
+    mc = sub.add_parser("mcp", help="MCP servers: list/add/remove/prune (opencode owns the config)")
     mc.add_argument("mcp_action", nargs="?", default="list",
-                    choices=["list", "add", "remove"])
+                    choices=["list", "add", "remove", "prune"])
+    mc.add_argument("--dry-run", action="store_true",
+                    help="`prune`: list broken servers without removing them")
     mc.add_argument("name", nargs="?", default="")
     mc.add_argument("--command", default="",
                     help="local server command line, shell-quoted "
@@ -1195,7 +1032,7 @@ def build_parser() -> argparse.ArgumentParser:
     k = sub.add_parser("skills")
     k.add_argument("skills_action",
                    choices=["list", "view", "pending", "approve", "reject",
-                            "add", "sources", "draft", "match", "update"])
+                            "add", "remove", "sources", "draft", "match", "update"])
     k.add_argument("name", nargs="?", default="",
                    help="skill id/name; for `add`: owner/repo, a GitHub URL, or a local directory")
     k.add_argument("--subpath", default="")
@@ -1239,31 +1076,14 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--grants", default="", help="grants file override (tests)")
     se.add_argument("--json", action="store_true")
     se.set_defaults(fn=cmd_secret)
-    mo = sub.add_parser("models", help="available models, worker routing, health checks")
+    mo = sub.add_parser("models", help="available models and sync age")
     mo.add_argument("models_action", nargs="?", default="list",
-                    choices=["list", "route", "check", "sync", "panel", "status",
-                             "council"])
-    mo.add_argument("--roles", nargs="*", default=[],
-                    help="only these worker roles (explore, code-reviewer, ...)")
+                    choices=["list", "sync", "status"])
     mo.add_argument("--tier", choices=["cheap", "mid", "strong"], default="",
                     help="`list`: only models of this tier")
     mo.add_argument("--free", action="store_true", help="`list`: only models that cost nothing")
-    mo.add_argument("--working", action="store_true",
-                    help="`list`: drop models whose last probe (or provider) failed")
-    mo.add_argument("--check", action="store_true",
-                    help="`route`: probe stale or failed models before reporting")
     mo.add_argument("--auto", action="store_true",
                     help="`sync`: only sync when the cache is stale, recents moved, or the last try failed")
-    mo.add_argument("--size", type=int, default=0,
-                    help="`panel`: seats, 2-4 (default 3; 4 adds panel-edge)")
-    mo.add_argument("--topic", default="",
-                    help="`panel`/`council`: topic the bundle is scoped to")
-    mo.add_argument("--vote", action="append", default=[],
-                    help="`council`: role=win|loss|tie[:note] (repeat once per seat)")
-    mo.add_argument("--answers", default="",
-                    help="`council`: judge these seat answers blind and record the "
-                         "ballots ({role: text} or [{role, text}] JSON; '-' reads stdin)")
-    mo.add_argument("--dry-run", action="store_true", help="`check`: list, do not probe")
     mo.add_argument("--json", action="store_true")
     mo.add_argument("--timeout", type=int, default=30, help="`sync`: metadata fetch timeout")
     mo.add_argument("--no-registry", action="store_true",
@@ -1290,8 +1110,14 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--setup-only", action="store_true",
                    help="ensure config+plugin, print paths, do not launch")
     t.set_defaults(fn=cmd_tui)
+    ag = sub.add_parser("agents", help="harness agent files: list/status/install/uninstall")
+    ag.add_argument("agents_action", nargs="?", default="list",
+                    choices=["list", "status", "install", "uninstall"])
+    ag.add_argument("--json", action="store_true")
+    ag.set_defaults(fn=cmd_agents)
     pl = sub.add_parser("plugin", help="opencode plugin (stock opencode, no fork)")
-    pl.add_argument("plugin_action", choices=["install", "uninstall", "path"])
+    pl.add_argument("plugin_action", choices=["install", "uninstall", "status", "path"])
+    pl.add_argument("--json", action="store_true")
     pl.add_argument("--from-release", default="",
                     help="install the plugin from a GitHub release instead of this checkout "
                          "(e.g. --from-release 0.3, plugin-v0.3, or default latest = newest plugin-v*)")
@@ -1308,7 +1134,7 @@ def main(argv=None) -> int:
         return 2
     if argv and not argv[0].startswith("-") and argv[0] not in (
             "doctor", "config", "pipeline", "skills", "memory", "setup",
-            "tui", "plugin", "risk", "models", "usage", "secret", "mcp"):
+            "tui", "plugin", "agents", "risk", "models", "usage", "secret", "mcp"):
         print(f"harness: unknown command {argv[0]!r} (retired headless commands: "
               f"chat, plan, checkpoint — live sessions run in opencode)",
               file=sys.stderr)

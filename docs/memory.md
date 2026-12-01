@@ -53,6 +53,8 @@ reads as recall but is only noise the caller would cite.
 `memory refine` stages one evidence excerpt for a lesson. When a lesson name has
 **two distinct excerpts**, `auto_refine` promotes it into `MEMORY.md` on its own
 and consumes the staged rows; one excerpt stays staged for review. That is
+Staged excerpts are capped at 500 rows (oldest dropped) so a bucket that never
+promotes cannot grow the table forever; promotion consumes the rows it used.
 `/refine`'s "2+ evidence excerpts" rule with the approval step automated by the
 evidence rather than by a human. Three identical excerpts still count as one.
 
@@ -88,3 +90,17 @@ Recall reaches the model two ways: the top-1 hint appended to the system prompt
 (`recalled memory: … (verify before relying)`), and `memory_recall` as a native
 opencode tool (reads the same `sessions.db` off disk) plus the plugin's
 compaction brief, so a summary never swallows the durable facts.
+
+Recall never competes with the live context. The tool is session-scoped: a
+question already recalled in this session is refused (word order and
+punctuation are normalized, and a narrower subset of an earlier query counts as
+the same question), and a different query returns only fact lines this session
+has not already seen. The session "context" hook also passes the message
+history to the recall state, so a fact whose text already appears in the
+session's own messages (a `memory_recall` result, the compaction brief, or a
+file the model just read) is filtered out and reported as already in context
+rather than repeated. Facts shorter than 24 characters are never filtered this
+way — too generic to prove present. That keeps the model from paying context
+twice for information it already holds. The rule the prompt states is the same one the
+tool enforces: if the fact is in the conversation, a worker summary, or a file
+you just read, use it and skip the recall.

@@ -1,7 +1,7 @@
 // Harness plugin for STOCK opencode v2. Installed by `harness plugin install`
 // into ~/.config/opencode/plugins/ (auto-discovered, no config entry needed).
 //
-// Loader contract (opencode v2.0.8, PluginModule.load + PluginSupervisor):
+// Loader contract (probed through opencode v2.3, PluginModule.load + PluginSupervisor):
 //   * The default export must be an object shaped { id, setup } (or
 //     { id, effect }); anything else fails the load with
 //     "Plugin must export a default definition with an id and an effect or
@@ -18,13 +18,14 @@
 // What it registers:
 //   1. skill seeding      ctx.skill.transform(editor => editor.add(skill))
 //   2. native tools       ctx.tool.transform(editor => editor.add(tool))
-//      skills_list / skill_view / memory_recall / models_route, plus todowrite / todoread —
-//      the plan tools opencode 2.x no longer ships, backed by the harness todo
-//      space (the same `todos` table the sidebar panel reads) — plus `wait`,
-//      a visible countdown sleep backed by the `waits` table the sidebar reads.
+//      skills_list / skill_view / memory_recall / models_status, plus todowrite / todoread —
+//      the plan tools opencode keeps opt-in behind experimental.todo, backed by
+//      the harness todo space (the same `todos` table the sidebar panel reads).
+//      Background subagents are native in v2.3, so there is no `wait` tool.
 //   3. output condensing  ctx.tool.hook("execute.after", fn)
 //   3b. worker rows        ctx.tool.hook("execute.before", fn) inserts the
-//      queued row, and the execute.after hook above marks it done/error
+//      queued row; the execute.after hook records the child sessionID and the
+//      row stays running until that child reports idle (v2.3 background).
 //   3c. temp redirect      the same execute.before hook rewrites a /tmp or
 //      /var/tmp path in a `shell` command to <project>/.opencode/temp, so a
 //      command that hardcodes the system temp cannot escape TMPDIR
@@ -481,13 +482,31 @@ function short(e: unknown): string {
 }
 
 /** Async subprocess helper: never blocks the opencode server's event loop. */
-async function run(cmd: string[]): Promise<{ ok: boolean; text: string }> {
+async function run(cmd: string[], env?: Record<string, string>,
+                   budgetMs = 30000): Promise<{ ok: boolean; text: string; err: string }> {
   try {
-    const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore" })
-    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
-    return { ok: code === 0, text: out ?? "" }
-  } catch {
-    return { ok: false, text: "" }
+    const proc = Bun.spawn(cmd, {
+      stdout: "pipe",
+      // stderr is a separate field, never merged into `text`: callers parse
+      // JSON from stdout, while `manage` needs the CLI's reason on failure.
+      stderr: "pipe",
+      ...(env ? { env: { ...process.env, ...env } } : {}),
+    })
+    const timer = setTimeout(() => {
+      try { proc.kill(9) } catch { /* already gone */ }
+    }, Math.max(1, budgetMs))
+    try {
+      const [out, err, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ])
+      return { ok: code === 0, text: out ?? "", err: err ?? "" }
+    } finally {
+      clearTimeout(timer)
+    }
+  } catch (e) {
+    return { ok: false, text: "", err: short(e) }
   }
 }
 
@@ -496,11 +515,13 @@ async function run(cmd: string[]): Promise<{ ok: boolean; text: string }> {
  * shell-out (the panel probes models and may re-sync) can never wedge the
  * tool call. stdout up to the kill is still returned.
  */
-async function runBudget(cmd: string[], budgetMs: number, feed?: string): Promise<{ ok: boolean; text: string }> {
+async function runBudget(cmd: string[], budgetMs: number, feed?: string,
+                         env?: Record<string, string>): Promise<{ ok: boolean; text: string }> {
   const proc = Bun.spawn(cmd, {
     stdout: "pipe",
     stderr: "ignore",
     ...(feed === undefined ? {} : { stdin: "pipe" }),
+    ...(env ? { env: { ...process.env, ...env } } : {}),
   })
   if (feed !== undefined) {
     try {
@@ -522,10 +543,6 @@ async function runBudget(cmd: string[], budgetMs: number, feed?: string): Promis
     clearTimeout(timer)
   }
 }
-
-/** Panel budget: a stale-list sync (~30s) plus a handful of real probes
- * (thinking models answer slowly) stays inside this ceiling — killed after. */
-const PANEL_BUDGET_MS = 300000
 
 /**
  * `ctx.skill.list()` returns the raw server response, whose shape differs
@@ -683,6 +700,18 @@ function skillTerms(text: unknown): Set<string> {
   }
   return out
 }
+/**
+ * Ranked skills first, then the rest once each — matched by ID, not by object
+ * identity. matchSkills returns spread copies, so `ranked.includes(item)` was
+ * always false and every matched skill was listed twice (◆ row + - row).
+ */
+export function orderSkills(items: Rec[], ranked: Rec[]): Rec[] {
+  const ids = new Set(ranked.map((s) => String(s?.id ?? s?.name ?? "")))
+  return ranked.length
+    ? [...ranked, ...items.filter((s) => !ids.has(String(s?.id ?? s?.name ?? "")))]
+    : items
+}
+
 function matchSkills(items: Rec[], query: string, limit = 3, minScore = 2): Rec[] {
   const q = skillTerms(query)
   if (!q.size) return []
@@ -700,61 +729,9 @@ function matchSkills(items: Rec[], query: string, limit = 3, minScore = 2): Rec[
 }
 
 /**
- * Format the per-role model table for the model: one line per worker, with the
- * tier, price, health and fallback. Pure so the node tests can pin it.
- */
-export function routeLines(rows: Rec[]): string {
-  if (!Array.isArray(rows) || !rows.length) {
-    return "no routed roles — run `harness models sync`, then check models.routes in .opencode/harness/harness.jsonc"
-  }
-  const lines = rows.map((r: Rec) => {
-    if (!r.pin) return `- ${r.role}: NO MODEL (${r.note || "run harness models sync"})`
-    const price = r.free ? "free" : `$${Number(r.cost_out ?? 0)}/M out`
-    // `working` is the probe's verdict, not a guess: ok came from a real
-    // request through opencode, failed carries the provider's own reason.
-    const state =
-      r.health === "ok" ? "working" :
-      r.health === "failed" ? `NOT WORKING: ${r.reason || "probe failed"}` :
-      "unchecked"
-    const fb = r.fallback_pin ? `; fallback ${r.fallback_pin}` : ""
-    const quotaNote = r.quota_note ? `; quota ${r.quota_note}` : ""
-    // A pin's cross-topic council record: the orchestrator should see that a
-    // model keeps losing debates before it dispatches it again.
-    const st = r.standing || {}
-    const wins = Number(st.wins ?? 0)
-    const losses = Number(st.losses ?? 0)
-    const record = wins + losses ? `; council W${wins}/L${losses}` : ""
-    const strengths = Array.isArray(r.strengths) && r.strengths.length
-      ? `, ${r.strengths.join("+")}` : ""
-    const released = r.released ? `, released ${String(r.released)}` : ""
-    const note = r.note ? ` (${r.note})` : ""
-    return `- ${r.role}: ${r.pin} [${r.tier}, ${price}${strengths}${released}, ${state}${fb}${quotaNote}${record}]${note}`
-  })
-  const badRows = rows.filter((r: Rec) => r.health === "failed")
-  const bad = badRows.map((r: Rec) => r.role)
-  const unchecked = rows
-    .filter((r: Rec) => r.pin && (r.health === "unverified" || r.health === "stale"))
-    .map((r: Rec) => r.role)
-  // Only say "manual" when the failed rows ARE manual pins: an auto-mode row
-  // with no candidate left has no owner model to blame, and telling the agent
-  // it was manual would hide that the tier router starved.
-  const manual = badRows.every((r: Rec) => r.source === "manual" || r.source === "role")
-  const badFix = badRows.some((r: Rec) => r.fallback_pin)
-    ? "use the named fallback or report the role blocked"
-    : manual
-      ? "report the role blocked — a manual model is never substituted"
-      : "report the role blocked"
-  const tail = [
-    bad.length ? `Do not dispatch: ${bad.join(", ")} — ${badFix}.` : "",
-    unchecked.length ? `Unchecked: ${unchecked.join(", ")} — call models_route with these roles and check=true before dispatching.` : "",
-  ].filter(Boolean)
-  return ["Pass each pin as the `model` field of its subagent call.", ...lines, ...tail].join("\n")
-}
-
-/**
  * Format the models_status JSON into <=15 text lines: counts + sync age,
- * verified strong free pins, recent failures, provider quota, warnings.
- * Pure so the node tests can pin it.
+ * strong free models, provider quota, warnings. Pure so the node tests can
+ * pin it.
  */
 export function modelsStatusLines(status: Rec): string {
   if (!status || typeof status !== "object") return "models_status: empty response"
@@ -771,23 +748,15 @@ export function modelsStatusLines(status: Rec): string {
   const staleMark = sync.stale ? " (stale)" : ""
   const errorMark = sync.last_error ? ` last_error="${String(sync.last_error).slice(0, 60)}"` : ""
   lines.push(
-    `models: ${counts.available ?? 0} available, ${counts.free ?? 0} free, ${counts.verified ?? 0} verified, ${counts.strong_free_verified ?? 0} strong-free-verified | sync ${ageStr} ago${staleMark}${errorMark}`
+    `models: ${counts.available ?? 0} available, ${counts.free ?? 0} free, ${counts.strong_free ?? 0} strong-free | sync ${ageStr} ago${staleMark}${errorMark}`
   )
 
-  // Verified strong free pins (up to 3)
+  // Strong free models (up to 3)
   const strongFree = recent
-    .filter((r: Rec) => r.free && r.tier === "strong" && r.health === "ok")
+    .filter((r: Rec) => r.free && r.tier === "strong")
     .slice(0, 3)
   if (strongFree.length) {
-    lines.push("strong-free-verified: " + strongFree.map((r: Rec) => `${r.pin || r.model}`).join(", "))
-  }
-
-  // Recent failures (up to 3)
-  const failures = recent
-    .filter((r: Rec) => r.health === "failed" && r.reason)
-    .slice(0, 3)
-  if (failures.length) {
-    lines.push("recent failures: " + failures.map((r: Rec) => `${r.model}: ${String(r.reason).slice(0, 80)}`).join("; "))
+    lines.push("strong-free: " + strongFree.map((r: Rec) => String(r.model)).join(", "))
   }
 
   // Provider quota lines (up to 3)
@@ -853,117 +822,6 @@ function kickAutosync(directory: string, sessionID: string): void {
   } catch {
     /* a model cache refresh must never break a turn */
   }
-}
-
-/**
- * The panel bundle → advice lines: seat pins (one per role, DISTINCT upstreams),
- * drift swaps, and where the next wave reads/writes the decision bundle.
- * Pure so the python tests can pin it. Keep the slug in sync with
- * `_bundle_slug()` in harness/cli.py.
- */
-function panelLines(bundle: Rec, directory: string): string {
-  const slug = (String(bundle?.topic ?? "default") || "default")
-    .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "default"
-  const path = `${directory}/.opencode/harness/panel/${slug}.json`
-  const rows: Rec[] = Array.isArray(bundle?.panel) ? bundle.panel : []
-  const lines = rows.map((r: Rec) => {
-    if (!r.pin) return `- ${r.role}: NO PANELIST (seat left open — steer without it)`
-    const state =
-      r.health === "ok" ? "working" :
-      r.health === "failed" ? `NOT WORKING: ${r.reason || "probe failed"}` :
-      "unchecked"
-    const fb = r.fallback_pin ? `; fallback ${r.fallback_pin}` : ""
-    return `- ${r.role}: ${r.pin} [${r.upstream}, ${state}${fb}]`
-  })
-  const swaps: Rec[] = Array.isArray(bundle?.model_replaced) ? bundle.model_replaced : []
-  const swapLines = swaps.map((s: Rec) =>
-    `- swapped ${s.role}: ${s.old} → ${s.new} (${s.reason || "drifted"})`)
-  return [
-    `Spawn each panelist as a subagent with its pin as the \`model\` field; merge the answers into ONE topic bundle.`,
-    ...lines,
-    ...swapLines,
-    `decision bundle: ${path} — a later wave reads/extends it (verdict, decisions, sources).`,
-  ].join("\n")
-}
-
-/**
- * Council roster → advice lines. Every seat is the owner's chosen model at a
- * different reasoning depth; the variant, profile and vote record are visible
- * so the orchestrator argues from the cross-check instead of guessing.
- */
-export function councilLines(doc: Rec): string {
-  const seats: Rec[] = Array.isArray(doc?.seats) ? doc.seats : []
-  if (!seats.length) {
-    return "council has no seats — set `models.model` to a provider/model, then call again"
-  }
-  const model = String(doc?.model ?? String(seats[0]?.pin ?? "").split("#")[0])
-  const head = `council ${String(doc?.topic ?? "default")} · round ${Number(doc?.round ?? 0)} · ${seats.length} variant seat(s)` +
-    (model ? ` of ${model}` : "")
-  const v = doc?.verdict ?? {}
-  const verdict = v && v.role
-    ? `round ${Number(v.round ?? 0)} verdict: ${String(v.role)} (${String(v.pin ?? "")}) ` +
-      `took ${Number(v.wins ?? 0)}/${Number(v.ballots ?? 0)} win(s) from ${Number(v.voters ?? 0)} voter(s)`
-    : ""
-  const lines = seats.map((s: Rec) => {
-    const strengths = Array.isArray(s.strengths) && s.strengths.length
-      ? s.strengths.join("+") : "-"
-    const free = s.free ? ", free" : ""
-    const variant = s.variant ? `variant ${String(s.variant)}, ` : ""
-    const released = s.released ? `, released ${String(s.released)}` : ""
-    const ctx = Number(s.context ?? 0)
-    const ctxText = ctx >= 1_000_000 ? `, ${(ctx / 1_000_000).toFixed(1)}M ctx`
-      : ctx > 0 ? `, ${Math.round(ctx / 1000)}k ctx` : ""
-    const state =
-      s.health === "ok" ? "working" :
-      s.health === "failed" ? `NOT WORKING: ${s.reason || "probe failed"}` :
-      "unchecked"
-    const note = s.note ? ` (${String(s.note)})` : ""
-    return `- ${String(s.role)}: ${String(s.pin)} [${variant}${String(s.tier ?? "?")}${free}, ${strengths}${released}${ctxText}, W${Number(s.wins ?? 0)}/L${Number(s.losses ?? 0)}, ${state}]${note}`
-  })
-  const warnings = (Array.isArray(doc?.warnings) ? doc.warnings : []).map((w: any) =>
-    `- warning: ${String(w).slice(0, 160)}`)
-  return [
-    head,
-    ...(verdict ? [verdict] : []),
-    ...lines,
-    ...warnings,
-    "Ask every seat the same question independently, then pass the answers back as `answers` ([{role,text}]) so each seat scores the others anonymously (one request per seat, own answer omitted) — or vote once per seat as `voter>target=win|loss|tie`. A seat never judges its own answer. The recorded verdict is the decision; a round with fewer than two voters is one voice, not a council.",
-  ].join("\n")
-}
-
-/**
- * Build the `models council` argv. `--roles` is a nargs="*" flag, so it must
- * come last or it would swallow the flags after it. Pure for the node tests.
- */
-export function councilArgs(directory: string, input: Rec): string[] {
-  const topic = String(input?.topic ?? "").trim()
-  const args = ["python3", "-m", "harness", "--root", directory,
-                "models", "council", "--json", "--topic", topic]
-  const size = Number(input?.size ?? 0)
-  if (Number.isFinite(size) && size > 0) args.push("--size", String(Math.round(size)))
-  for (const vote of (Array.isArray(input?.votes) ? input.votes : [])) {
-    const text = String(vote ?? "").trim()
-    if (text) args.push("--vote", text)
-  }
-  // Answers travel on stdin, never argv: a plan is too big for a safe argument
-  // and a shell is never involved.
-  if (Array.isArray(input?.answers) && input.answers.length) {
-    args.push("--answers", "-")
-  }
-  const roles = (Array.isArray(input?.roles) ? input.roles : [])
-    .map((r: any) => String(r ?? "").trim())
-    .filter(Boolean)
-  if (roles.length) args.push("--roles", ...roles)
-  return args
-}
-
-/** The stdin payload for a blind judge pass: only well-formed seat answers. */
-export function councilAnswers(input: Rec): string {
-  const rows = (Array.isArray(input?.answers) ? input.answers : [])
-    .map((a: Rec) => ({ role: String(a?.role ?? "").trim(),
-                        text: String(a?.text ?? "") }))
-    .filter((a: Rec) => a.role && a.text)
-  return rows.length ? JSON.stringify(rows) : ""
 }
 
 /**
@@ -1377,6 +1235,63 @@ function fitBrief(head: string, factItems: string[], todos: string[]): string {
   return items.join("\n")
 }
 
+/** opencode's data DB: env override, else the XDG data dir. Never created. */
+function opencodeDbPath(): string {
+  const env = String(process.env.OPENCODE_DB ?? "")
+  const dataHome = process.env.XDG_DATA_HOME || `${process.env.HOME}/.local/share`
+  return env && env !== ":memory:" && (env.includes("/") || env.endsWith(".db"))
+    ? env
+    : `${dataHome}/opencode/opencode.db`
+}
+
+/**
+ * The model the live opencode session was last using, as `provider/model`.
+ *
+ * The config file is not the truth: a user can switch models in the TUI and the
+ * session row is the only durable record of that choice. Every agent inherits
+ * this one model — there is no per-role routing or variant. Best-effort: no DB
+ * / no row is an empty answer, and the CLI falls back to `models.model` or
+ * opencode.json.
+ */
+async function sessionModel(sessionID: string): Promise<string> {
+  if (!sessionID) return ""
+  try {
+    const dbPath = opencodeDbPath()
+    if (!(await Bun.file(dbPath).exists())) return ""
+    const { Database } = await import("bun:sqlite").catch(() => ({}) as any)
+    if (!Database) return ""
+    const db = new Database(dbPath, { readonly: true })
+    try {
+      // `session_v2` is the v2 store; `session` covers an older database.
+      for (const table of ["session_v2", "session"]) {
+        try {
+          const row = db.query(`SELECT model FROM ${table} WHERE id=?`).get(sessionID) as Rec | undefined
+          const raw = String((row as Rec | undefined)?.model ?? "")
+          if (!raw) continue
+          const m = JSON.parse(raw) as Rec
+          const provider = String(m?.providerID ?? "").trim()
+          const id = String(m?.id ?? m?.modelID ?? "").trim()
+          if (!provider || !id) continue
+          return `${provider}/${id}`
+        } catch {
+          /* table missing or a malformed model row: try the next shape */
+        }
+      }
+      return ""
+    } finally {
+      db.close()
+    }
+  } catch {
+    return ""
+  }
+}
+
+/** The model the live session runs, so the plan and status agree with a TUI switch. */
+async function sessionModelEnv(context?: Rec): Promise<Record<string, string> | undefined> {
+  const live = await sessionModel(String(context?.sessionID ?? ""))
+  return live ? { HARNESS_SESSION_MODEL: live } : undefined
+}
+
 /**
  * The compaction brief in ONE read-only open: newest facts + this session's
  * open todos. The hook used to call facts() then readTodos() — two opens of
@@ -1433,12 +1348,7 @@ async function compactionBrief(projectDir: string, sessionID: string): Promise<s
 async function mirrorOpencodeTodos(sessionID: string, rows: Rec[]): Promise<void> {
   if (!sessionID) return
   try {
-    const env = String(process.env.OPENCODE_DB ?? "")
-    const dataHome = process.env.XDG_DATA_HOME || `${process.env.HOME}/.local/share`
-    const dbPath =
-      env && env !== ":memory:" && (env.includes("/") || env.endsWith(".db"))
-        ? env
-        : `${dataHome}/opencode/opencode.db`
+    const dbPath = opencodeDbPath()
     const { Database } = await import("bun:sqlite").catch(() => ({}) as any)
     if (!Database) return
     // Never CREATE a foreign app's database: if opencode has never run there
@@ -1447,6 +1357,19 @@ async function mirrorOpencodeTodos(sessionID: string, rows: Rec[]): Promise<void
     const db = new Database(dbPath)
     try {
       db.run("PRAGMA busy_timeout=3000")
+      // opencode 2.4 no longer ships a `todo` table at all. Writing blind made
+      // every todowrite log "no such table: todo" and still claim a mirror; the
+      // harness todo space is the source of truth, so skip silently when the
+      // host has nowhere to put the copy.
+      let hasTodo = false
+      try {
+        hasTodo = Boolean(db.query(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name='todo' LIMIT 1",
+        ).get())
+      } catch {
+        return
+      }
+      if (!hasTodo) return
       const now = Date.now()
       // One transaction: a crash between the DELETE and the INSERTs must not
       // leave opencode's own table emptier than it was — the mirror either
@@ -1514,103 +1437,6 @@ async function writeTodos(projectDir: string, sessionID: string, todos: any): Pr
   }
 }
 
-/** Cap on one `wait` call: a sidebar countdown, not a parking lot. */
-const MAX_WAIT_S = 600
-
-/**
- * Sleep without blocking the opencode server's event loop (same async rule
- * as `run` above: a timer, never a spin).
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms))
-}
-
-/**
- * The `wait` tool's countdown rows: `waits(id, label, deadline, total_ms)` in
- * the same project state DB as the todo space, so the TUI reads it in its one
- * read-only open. `deadline` is epoch MILLISECONDS (Date.now() based);
- * `total_ms` is the full countdown length, so the TUI can draw an
- * elapsed/total bar (pre-migration rows have none and read back as plain
- * text). The row lives only for the sleep and is deleted on expiry. A killed
- * call never reaches the delete, so every touch of the table also sweeps rows
- * whose deadline already passed (sweepExpiredWaits) — and the TUI hides
- * expired rows outright, so a stuck row can never linger in the panel.
- * Best-effort on purpose: a lost countdown must never fail the wait itself.
- */
-/**
- * Delete countdown rows whose deadline already passed. A killed `wait` never
- * reaches its own clearWait (the host drops the call), so without this the row
- * would linger until the deadline's owner cleaned it — which is nobody. Every
- * touch of the table sweeps the dead instead. Best-effort like the rest.
- */
-function sweepExpiredWaits(db: any): void {
-  try {
-    db.run("DELETE FROM waits WHERE deadline < ?", Date.now())
-  } catch {
-    /* table missing or busy */
-  }
-}
-
-async function recordWait(projectDir: string, id: string, label: string, deadline: number, totalMs = 0): Promise<void> {
-  const db = await todoDb(projectDir, true)
-  if (!db) return
-  try {
-    db.run("CREATE TABLE IF NOT EXISTS waits(id TEXT PRIMARY KEY, label TEXT, deadline INTEGER, total_ms INTEGER)")
-    // ADD COLUMN IF NOT EXISTS-style migration for pre-total rows: a no-op
-    // when the column is already there (fresh DBs land it via the CREATE
-    // above), never a failure on old DBs.
-    try {
-      db.run("ALTER TABLE waits ADD COLUMN total_ms INTEGER")
-    } catch {
-      /* column already exists */
-    }
-    const total = Number(totalMs) > 0 ? Math.floor(Number(totalMs)) : 0
-    try {
-      if (total > 0) {
-        db.run(
-          "INSERT OR REPLACE INTO waits(id, label, deadline, total_ms) VALUES(?,?,?,?)",
-          id,
-          label,
-          deadline,
-          total,
-        )
-      } else {
-        db.run("INSERT OR REPLACE INTO waits(id, label, deadline) VALUES(?,?,?)", id, label, deadline)
-      }
-    } catch {
-      // The migration raced or failed: label+deadline still land, the row
-      // just reads back without a total (the TUI falls back to text form).
-      db.run("INSERT OR REPLACE INTO waits(id, label, deadline) VALUES(?,?,?)", id, label, deadline)
-    }
-    sweepExpiredWaits(db)
-  } catch {
-    /* sidebar countdown best-effort */
-  } finally {
-    try {
-      db.close()
-    } catch {
-      /* already closed */
-    }
-  }
-}
-
-async function clearWait(projectDir: string, id: string): Promise<void> {
-  const db = await todoDb(projectDir)
-  if (!db) return
-  try {
-    db.run("DELETE FROM waits WHERE id = ?", id)
-    sweepExpiredWaits(db)
-  } catch {
-    /* already gone */
-  } finally {
-    try {
-      db.close()
-    } catch {
-      /* already closed */
-    }
-  }
-}
-
 /** Words long enough to be worth matching; falls back to the phrase itself. */
 function terms(query: string): string[] {
   const ws = String(query ?? "")
@@ -1619,13 +1445,172 @@ function terms(query: string): string[] {
   return [...new Set(ws)].slice(0, 5)
 }
 
+/**
+ * Per-session recall memory: which questions were already asked and which fact
+ * lines were already returned. Re-answering a question whose answer is already
+ * in the live context only spends window, so repeats are refused.
+ *
+ * Module state is the right scope: a new session starts with a fresh context,
+ * so its recall state resets with it. Capped so a long-lived process cannot
+ * grow it without bound.
+ */
+interface RecallState {
+  queries: string[]
+  lines: Set<string>
+  ctx: string
+  ts: number
+  /** Messages already folded into `ctx`, and the hash of the last one: the
+   * transcript is append-only between compactions, so the next firing only
+   * has to normalize what is new instead of re-walking the whole history. */
+  noteCount?: number
+  noteHash?: string
+}
+const RECALL_STATE = new Map<string, RecallState>()
+const RECALL_SESSIONS = 200
+const RECALL_QUERIES = 50
+const RECALL_LINES = 400
+/** How much of the session transcript is kept for "already in context" tests. */
+const RECALL_CTX_CHARS = 150_000
+/** A fact shorter than this is too generic to prove it is already present. */
+const RECALL_MIN_PROBE = 24
+/** How much of a fact's normalized text must appear in the transcript. */
+const RECALL_PROBE_CHARS = 80
+
+export function recallSignature(query: string): string {
+  const toks = String(query ?? "").toLowerCase().match(/[a-z0-9]{3,}/g) ?? []
+  return [...new Set(toks)].sort().join("|")
+}
+
+/**
+ * Is this question already answered in this session? A subset counts: after
+ * recalling "auth token refresh", asking "auth refresh" asks the same thing.
+ */
+export function recallAlreadyCovered(query: string, seen: string[]): boolean {
+  const sig = recallSignature(query)
+  if (!sig) return false
+  const want = sig.split("|")
+  return seen.some((old) => {
+    const have = new Set(String(old).split("|"))
+    return want.every((t) => have.has(t))
+  })
+}
+
+/** Lowercase, punctuation-free text: the shape containment checks compare in. */
+export function recallNormalize(text: string): string {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+}
+
+/**
+ * Record the text this session already carries, so recall never hands back a
+ * fact the model can already see. The "context" hook fires before each
+ * generation with the full message history, which is exactly the window.
+ */
+export function recallNoteContext(sessionID: string, messages: any): void {
+  const state = recallState(sessionID)
+  if (!state || !Array.isArray(messages) || !messages.length) return
+  // Append-only fast path: when the message the last call ended on is still
+  // the same row, only the new tail is normalized. A compaction rewrites the
+  // array, the hash check fails, and the next branch rebuilds from scratch.
+  const seenCount = Number(state.noteCount ?? 0)
+  let from = 0
+  if (seenCount > 0 && seenCount <= messages.length) {
+    const prev = messages[seenCount - 1]
+    if (prev && histHash(memMessageText(prev)) === String(state.noteHash ?? "")) {
+      from = seenCount
+    }
+  }
+  const parts: string[] = []
+  for (let i = from; i < messages.length; i++) {
+    const t = memMessageText(messages[i])
+    if (t) parts.push(t)
+  }
+  // Slice before normalizing so a long session is not re-walked every turn;
+  // punctuation removal only shrinks text, so 4x the kept size is a safe tail.
+  const raw = parts.join("\n")
+  const tail = raw.length > RECALL_CTX_CHARS * 4 ? raw.slice(-RECALL_CTX_CHARS * 4) : raw
+  const blob = recallNormalize(tail)
+  if (blob) {
+    // The kept window is the tail of the whole transcript, so appending this
+    // call's blob (or replacing it after a rebuild) is the same answer for a
+    // fraction of the work.
+    const merged = from > 0 && state.ctx ? `${state.ctx} ${blob}` : blob
+    state.ctx = merged.length > RECALL_CTX_CHARS ? merged.slice(-RECALL_CTX_CHARS) : merged
+  } else if (from === 0) {
+    state.ctx = ""
+  }
+  state.noteCount = messages.length
+  state.noteHash = histHash(memMessageText(messages[messages.length - 1] as Rec))
+}
+
+/**
+ * Is this fact line already in the session transcript? Compares the fact TEXT
+ * (source tag stripped) against the normalized transcript, using an 80-char
+ * prefix so a truncated fact line still matches the full sentence it came
+ * from. Short facts never match: a 20-char fragment appears in prose by luck.
+ */
+export function recallInSession(line: string, blob: string): boolean {
+  if (!blob) return false
+  const body = String(line ?? "").replace(/^-\s*\[[^\]]*\]\s*/, "")
+  const core = recallNormalize(body)
+  if (core.length < RECALL_MIN_PROBE) return false
+  return blob.includes(core.slice(0, RECALL_PROBE_CHARS))
+}
+
+function recallState(sessionID: string): RecallState | undefined {
+  if (!sessionID) return undefined
+  let state = RECALL_STATE.get(sessionID)
+  if (!state) {
+    if (RECALL_STATE.size >= RECALL_SESSIONS) {
+      const oldest = RECALL_STATE.keys().next().value
+      if (oldest !== undefined) RECALL_STATE.delete(oldest)
+    }
+    state = { queries: [], lines: new Set(), ctx: "", ts: Date.now() }
+    RECALL_STATE.set(sessionID, state)
+  }
+  state.ts = Date.now()
+  return state
+}
+
 /** Keyword recall for the memory_recall tool. "" means nothing relevant. */
-async function recallFacts(query: string, projectDir: string): Promise<string> {
+async function recallFacts(query: string, projectDir: string,
+                           sessionID = ""): Promise<string> {
+  const state = recallState(sessionID)
+  if (state && recallAlreadyCovered(query, state.queries)) {
+    return "(already recalled in this session — use the earlier result; nothing repeated)"
+  }
   const ws = terms(query)
-  if (ws.length) return (await facts(projectDir, ws)).join("\n")
-  const whole = String(query ?? "").trim()
-  if (whole.length > 2) return (await facts(projectDir, [whole])).join("\n")
-  return ""
+  let lines: string[]
+  if (ws.length) lines = await facts(projectDir, ws)
+  else {
+    const whole = String(query ?? "").trim()
+    lines = whole.length > 2 ? await facts(projectDir, [whole]) : []
+  }
+  if (state) {
+    const sig = recallSignature(query)
+    if (sig) state.queries = [...state.queries, sig].slice(-RECALL_QUERIES)
+    // Two filters: facts the transcript already shows (this turn's context),
+    // then facts an earlier recall in this session already returned.
+    const visible = state.ctx ? lines.filter((l) => !recallInSession(l, state.ctx)) : lines
+    const fresh = visible.filter((l) => !state.lines.has(l))
+    for (const line of lines) state.lines.add(line)
+    if (state.lines.size > RECALL_LINES) {
+      state.lines = new Set([...state.lines].slice(-RECALL_LINES))
+    }
+    if (!fresh.length) {
+      if (visible.length) {
+        return "(no new facts — everything for this query was already recalled in this session)"
+      }
+      return lines.length
+        ? "(no new facts — this query's facts are already in this session's context)"
+        : ""
+    }
+    return fresh.join("\n")
+  }
+  return lines.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -1677,6 +1662,8 @@ const WORKER_TIMEOUT_DEFAULT_S = 600
 const MEM_MIN_EVIDENCE = 2
 const MEM_MAX_EVIDENCE_LEN = 8000
 const MEM_MAX_GIST_LEN = 200
+/** Rows the never-promoted staging queue may hold before the oldest are dropped. */
+const MEM_PENDING_CAP = 500
 /** History truncation parity with add_message() in harness/store.py. */
 const HIST_MAX_CONTENT = 20000
 const HIST_MAX_FTS = 8000
@@ -1841,7 +1828,34 @@ function memAssistantTexts(messages: any): string[] {
  * uses; only enabled/max_facts are picked out, so a half-written file cannot
  * break anything. Fail-open: unreadable means enabled with defaults.
  */
-async function memoryConfig(projectDir: string): Promise<{ enabled: boolean; maxFacts: number; capLines: number; workerTimeoutS: number; skillNudge: boolean }> {
+interface MemorySettings {
+  enabled: boolean
+  maxFacts: number
+  capLines: number
+  workerTimeoutS: number
+  skillNudge: boolean
+}
+
+/** Config changes are rare; the context hook fires before every generation and
+ * asked this twice each time (nudge + capture), re-reading the user file and
+ * every ancestor project file. A short TTL keeps an edit visible within two
+ * seconds without paying file I/O on the hottest hook in the plugin. */
+const MEMORY_CFG_TTL_MS = 2000
+const MEMORY_CFG_CACHE = new Map<string, { at: number; value: MemorySettings }>()
+
+async function memoryConfig(projectDir: string): Promise<MemorySettings> {
+  const hit = MEMORY_CFG_CACHE.get(projectDir)
+  if (hit && Date.now() - hit.at < MEMORY_CFG_TTL_MS) return hit.value
+  const value = await readMemoryConfig(projectDir)
+  if (MEMORY_CFG_CACHE.size >= 50) {
+    const oldest = MEMORY_CFG_CACHE.keys().next().value
+    if (oldest !== undefined) MEMORY_CFG_CACHE.delete(oldest)
+  }
+  MEMORY_CFG_CACHE.set(projectDir, { at: Date.now(), value })
+  return value
+}
+
+async function readMemoryConfig(projectDir: string): Promise<MemorySettings> {
   let enabled = true
   let maxFacts = MEM_DEFAULT_MAX_FACTS
   let capLines = MEM_DEFAULT_CAP_LINES
@@ -1930,7 +1944,7 @@ async function memDb(projectDir: string): Promise<any> {
     )
     db.run("CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, session UNINDEXED, tokenize='porter')")
     db.run("CREATE TABLE IF NOT EXISTS context_mark(session TEXT PRIMARY KEY, seen INTEGER)")
-// Additive migration for pre-epoch marks, same shape as waits.total_ms: a no-op
+// Additive migration for pre-epoch marks: a no-op
 // once the column exists (fresh DBs get it below), never a failure on old DBs.
 // captureHistory reads it in its own try and falls back to the count-only key.
 try {
@@ -1942,6 +1956,14 @@ try {
     db.run(
       "CREATE TABLE IF NOT EXISTS workers(id TEXT PRIMARY KEY, session TEXT, name TEXT, category TEXT, model TEXT, status TEXT, cost REAL, updated INTEGER)",
     )
+    // Additive migration: opencode 2.3 runs subagents in the background, so the
+    // tool call's row must remember WHICH child session to watch. A no-op once
+    // the column exists, never a failure on an old DB.
+    try {
+      db.run("ALTER TABLE workers ADD COLUMN child TEXT")
+    } catch {
+      /* column already exists */
+    }
     // Which skills this session actually loaded. One row per skill per session
     // (a repeat load refreshes `ts`), so the panel can show usage instead of
     // dumping the whole installed catalogue.
@@ -1979,7 +2001,7 @@ function memSaveFact(db: any, text: string, source: string, maxFacts: number): n
 /** Texts of this session already captured (in-process cursor: the hook fires
  * once per generation, often with the same history twice). Survives nothing
  * by design — the DB dupe check is the cross-restart backstop. */
-const memSeen = new Map<string, string[]>()
+const memSeen = new Map<string, Set<string>>()
 
 // ---------------------------------------------------------------------------
 // History feed: the retired headless writer (add_message in store.py) stored
@@ -2047,15 +2069,34 @@ async function captureHistory(db: any, sessionID: string, messages: any): Promis
     }
     if (start >= messages.length) return
     const now = Math.floor(Date.now() / 1000)
+    // A compaction rewrites the transcript and resets `start` to 0, but the
+    // surviving tail is already stored: without this set every compaction
+    // re-appended those rows (and their FTS copies), so recall's snippet half
+    // returned duplicates. Only a rebuild needs the guard; an append cannot
+    // repeat a row the mark already covers.
+    const known = new Set<string>()
+    if (start === 0) {
+      try {
+        const rows = db.query(
+          "SELECT content FROM messages WHERE session=? ORDER BY id DESC LIMIT 1000",
+        ).all(sessionID) as Rec[]
+        for (const r of rows) known.add(String(r?.content ?? ""))
+      } catch {
+        /* no messages table yet: nothing to dedupe against */
+      }
+    }
     for (let i = start; i < messages.length; i++) {
       const raw = memMessageText(messages[i] as Rec)
       if (!memNormalize(raw)) continue
+      const clipped = raw.slice(0, HIST_MAX_CONTENT)
+      if (known.has(clipped)) continue
+      known.add(clipped)
       try {
         db.run(
           "INSERT INTO messages(session,role,content,ts) VALUES(?,?,?,?)",
           sessionID,
           histRole(messages[i] as Rec),
-          raw.slice(0, HIST_MAX_CONTENT),
+          clipped,
           now,
         )
         try {
@@ -2128,6 +2169,14 @@ function memStageLesson(db: any, name: string, excerpt: string, gist: string): n
       String(gist ?? "").slice(0, MEM_MAX_GIST_LEN),
       Math.floor(Date.now() / 1000),
     )
+    // Bounded growth: rows that never reach a promotable bucket are never
+    // consumed, so the table used to grow forever (731 rows in this project).
+    try {
+      db.run("DELETE FROM pending WHERE id NOT IN "
+        + "(SELECT id FROM pending ORDER BY id DESC LIMIT ?)", MEM_PENDING_CAP)
+    } catch {
+      /* cap is best-effort; the excerpt itself is already staged */
+    }
     return Number(db.query("SELECT last_insert_rowid() AS id").get()?.id ?? 0) || 0
   } catch {
     return 0
@@ -2263,18 +2312,31 @@ async function captureMemory(projectDir: string, sessionID: string, agent: unkno
   if (!cfg.enabled) return
   const texts = memAssistantTexts(messages)
   if (!texts.length) return
+  // Hashes, not raw texts: the old array held up to 200 full assistant
+  // messages and every firing compared each message against all of them with
+  // `includes`, i.e. megabytes of string comparison per generation.
   let seen = memSeen.get(sessionID)
   if (!seen) {
-    seen = []
+    seen = new Set<string>()
     memSeen.set(sessionID, seen)
   }
-  const fresh = texts.filter((t) => {
+  const fresh: string[] = []
+  const admitted: string[] = []
+  for (const t of texts) {
     const n = memNormalize(t)
-    return n !== "" && !seen.includes(n)
-  })
-  for (const t of fresh) {
-    seen.push(memNormalize(t))
-    while (seen.length > MEM_SEEN_PER_SESSION) seen.shift()
+    if (!n) continue
+    const h = histHash(n)
+    if (seen.has(h) || admitted.includes(h)) continue
+    admitted.push(h)
+    fresh.push(t)
+  }
+  for (const h of admitted) {
+    seen.add(h)
+    while (seen.size > MEM_SEEN_PER_SESSION) {
+      const oldest = seen.values().next().value
+      if (oldest === undefined) break
+      seen.delete(oldest)
+    }
   }
   const db = await memDb(projectDir)
   if (!db) return
@@ -2471,15 +2533,18 @@ async function recordSkillUse(projectDir: string, sessionID: string, name: unkno
  * `stale` verdict string is never written — that stays `harness doctor`'s
  * computed rule (`budgets.worker_timeout_s` × 2). `updated` is kept so the
  * row keeps its stuck age for the panel; only queued/running rows ever match,
- * so a terminal row is never clobbered. Best-effort like sweepExpiredWaits:
- * a missing or busy table costs nothing and never breaks tool execution.
+ * so a terminal row is never clobbered. A row tracking a background child is
+ * excluded: `updated` is the launch time, not a heartbeat, so a long child
+ * would be retired while it is still working — its detached wait owns the
+ * terminal transition. Best-effort like the memory tables: a missing or busy
+ * table costs nothing and never breaks tool execution.
  */
 function sweepStaleWorkers(db: any, timeoutS: number): void {
   try {
     const gap = Math.floor(Number(timeoutS) || WORKER_TIMEOUT_DEFAULT_S)
     if (gap <= 0) return
     db.run(
-      "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND updated < ?",
+      "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND (child IS NULL OR child='') AND updated < ?",
       Math.floor(Date.now() / 1000) - gap,
     )
   } catch {
@@ -2513,14 +2578,14 @@ async function workerStarted(projectDir: string, event: Rec): Promise<void> {
         workerId(event),
         String(event?.sessionID ?? ""),
         workerName(input),
-        String(input?.subagent_type ?? input?.category ?? ""),
+        String(input?.agent ?? input?.subagent_type ?? input?.category ?? ""),
         String(input?.model ?? ""),
         "queued",
         0,
         Math.floor(Date.now() / 1000),
       )
-      // Every touch of the table reconciles (same precedent as the waits
-      // sweep): an aborted call never fires execute.after, so its row would
+      // Every touch of the table reconciles: an aborted call never fires
+      // execute.after, so its row would
       // otherwise claim `queued` — and count as active — forever.
       sweepStaleWorkers(db, (await memoryConfig(projectDir)).workerTimeoutS)
     } finally {
@@ -2535,49 +2600,124 @@ async function workerStarted(projectDir: string, event: Rec): Promise<void> {
   }
 }
 
-async function workerFinished(projectDir: string, event: Rec): Promise<void> {
+/**
+ * The child session a `subagent` call owns. opencode 2.3 returns immediately
+ * with this id in the tool result; a continue call passes it as `input.sessionID`
+ * instead. Older/foreground hosts name no child, so the call itself is terminal.
+ */
+function childSessionId(event: Rec): string {
+  const id = (value: unknown): string => {
+    const v = String(value ?? "").trim()
+    return /^ses_[A-Za-z0-9]+$/.test(v) ? v : ""
+  }
+  const input = (event?.input ?? {}) as Rec
+  const explicit = id(input?.sessionID)
+  if (explicit) return explicit
+  const meta = (event?.result?.metadata ?? event?.metadata ?? {}) as Rec
+  for (const key of ["sessionID", "sessionId", "childSessionID"]) {
+    const found = id(meta?.[key])
+    if (found) return found
+  }
+  const content = event?.result?.content
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      const m = String(part?.text ?? "").match(/\bses_[A-Za-z0-9]+\b/)
+      if (m) return m[0]
+    }
+  }
+  const m = String(content ?? "").match(/\bses_[A-Za-z0-9]+\b/)
+  return m ? m[0] : ""
+}
+
+/**
+ * Finish one worker row and record the durable outcome. Called when the tool
+ * call itself completes (no child), or after the background child reports idle
+ * (v2.3), so a row never claims `done` while its child is still working.
+ */
+async function finishWorkerRow(projectDir: string, id: string, status: string, event: Rec): Promise<void> {
+  const db = await memDb(projectDir)
+  if (!db) return
+  try {
+    db.run(
+      "UPDATE workers SET status=?, updated=? WHERE id=? AND status IN ('queued','running')",
+      status,
+      Math.floor(Date.now() / 1000),
+      id,
+    )
+    sweepStaleWorkers(db, (await memoryConfig(projectDir)).workerTimeoutS)
+    // Fusion: a finished subagent is a verified outcome (unlike the context
+    // hook, which only ever writes `progress`), so it also drops one memory
+    // note through the existing writer — done→done, error→blocked. Same
+    // guarantees: opt-out honored, secrets refused, dupe-checked (a repeat
+    // fire for the same call writes the identical text, which the writer
+    // drops), capped. Never breaks tool execution.
+    try {
+      const row = db.query("SELECT name, session FROM workers WHERE id=?").get(id) as any
+      const wname = String(row?.name ?? event?.input?.description ?? "").replace(/\s+/g, " ").trim().slice(0, 80)
+      const wsession = String(row?.session ?? event?.sessionID ?? id).slice(0, 24)
+      const noteStatus = status === "error" ? "blocked" : "done"
+      const note = `${noteStatus} [${wsession}]: worker ${wname || "subagent"} ${noteStatus === "done" ? "finished" : "errored"}`
+      if (note && !memSecret(note)) {
+        const cfg = await memoryConfig(projectDir)
+        if (cfg.enabled) memSaveFact(db, note, "progress", cfg.maxFacts)
+      }
+    } catch {
+      /* memory note best-effort; the worker row above is the record */
+    }
+  } finally {
+    try {
+      db.close()
+    } catch {
+      /* already closed */
+    }
+  }
+}
+
+async function workerFinished(ctx: Rec, projectDir: string, event: Rec): Promise<void> {
   try {
     if (!WORKER_TOOLS.has(String(event?.tool ?? ""))) return
     const id = String(event?.id ?? event?.callID ?? "")
     if (!id) return
-    const db = await memDb(projectDir)
-    if (!db) return
-    try {
-      db.run(
-        "UPDATE workers SET status=?, updated=? WHERE id=? AND status IN ('queued','running')",
-        event?.status === "error" ? "error" : "done",
-        Math.floor(Date.now() / 1000),
-        id,
-      )
-      // A completion is also a touch of the table: reconcile the pool on the
-      // way out, same as workerStarted does on the way in.
-      sweepStaleWorkers(db, (await memoryConfig(projectDir)).workerTimeoutS)
-      // Fusion: a finished subagent is a verified outcome (unlike the context
-      // hook, which only ever writes `progress`), so it also drops one memory
-      // note through the existing writer — done→done, error→blocked. Same
-      // guarantees: opt-out honored, secrets refused, dupe-checked (a repeat
-      // fire for the same call writes the identical text, which the writer
-      // drops), capped. Never breaks tool execution.
-      try {
-        const row = db.query("SELECT name, session FROM workers WHERE id=?").get(id) as any
-        const wname = String(row?.name ?? event?.input?.description ?? "").replace(/\s+/g, " ").trim().slice(0, 80)
-        const wsession = String(row?.session ?? event?.sessionID ?? id).slice(0, 24)
-        const status = event?.status === "error" ? "blocked" : "done"
-        const note = `${status} [${wsession}]: worker ${wname || "subagent"} ${status === "done" ? "finished" : "errored"}`
-        if (note && !memSecret(note)) {
-          const cfg = await memoryConfig(projectDir)
-          if (cfg.enabled) memSaveFact(db, note, "progress", cfg.maxFacts)
+    const failed = event?.status === "error"
+    // v2.3 subagents are background: the call returns at once, the child keeps
+    // working, and its report arrives later. Keep the row running against the
+    // child session until that report lands (ctx.session.wait), else the panel
+    // would say `done` while the worker is still spending tokens.
+    const child = failed ? "" : childSessionId(event)
+    const canWatch = Boolean(child) && typeof ctx?.session?.wait === "function"
+    if (canWatch) {
+      const db = await memDb(projectDir)
+      if (db) {
+        try {
+          db.run(
+            "UPDATE workers SET status='running', child=?, updated=? WHERE id=? AND status IN ('queued','running')",
+            child,
+            Math.floor(Date.now() / 1000),
+            id,
+          )
+          sweepStaleWorkers(db, (await memoryConfig(projectDir)).workerTimeoutS)
+        } finally {
+          try {
+            db.close()
+          } catch {
+            /* already closed */
+          }
         }
-      } catch {
-        /* memory note best-effort; the worker row above is the record */
       }
-    } finally {
-      try {
-        db.close()
-      } catch {
-        /* already closed */
-      }
+      // Detached on purpose: awaiting here would turn the background subagent
+      // call back into a foreground one and stall the parent's next step.
+      void (async () => {
+        let status = "done"
+        try {
+          await ctx.session.wait({ sessionID: child })
+        } catch {
+          status = "error"
+        }
+        await finishWorkerRow(projectDir, id, status, event)
+      })()
+      return
     }
+    await finishWorkerRow(projectDir, id, failed ? "error" : "done", event)
   } catch {
     /* never break tool execution */
   }
@@ -2738,14 +2878,16 @@ const HarnessPlugin = {
             if (!items.length) items = await seedSkills(directory)
             const query = String(input?.query ?? "").trim()
             const ranked = query ? matchSkills(items, query) : []
-            const order = ranked.length
-              ? [...ranked, ...items.filter((s: Rec) => !ranked.includes(s))]
-              : items
+            // matchSkills spreads each skill into a new object, so ranking by
+            // object identity appended every match a second time: list the
+            // matched ids once, then everything else.
+            const rankedIds = new Set(ranked.map((s: Rec) => String(s.id ?? s.name ?? "")))
+            const order = orderSkills(items, ranked)
             const likely = ranked.length
               ? `likely for this task: ${ranked.map((s: Rec) => s.id ?? s.name).join(", ")}\n`
               : ""
             const text = order
-              .map((s: Rec) => `${ranked.includes(s) ? "◆" : "-"} ${s.id ?? s.name}: ${shortenDesc(s.description)}`)
+              .map((s: Rec) => `${rankedIds.has(String(s.id ?? s.name ?? "")) ? "◆" : "-"} ${s.id ?? s.name}: ${shortenDesc(s.description)}`)
               .join("\n")
             if (text) {
               return { content: `${likely}${text}\n(${items.length} skills — call skill_view with an id to load one)` }
@@ -2798,7 +2940,11 @@ const HarnessPlugin = {
 
         add({
           name: "memory_recall",
-          description: "Recall durable harness facts relevant to a query. Verify before relying on them.",
+          description:
+            "Recall durable harness facts relevant to a query. Skip this call when the fact is " +
+            "already in the current conversation, a worker summary, or a file you just read — " +
+            "memory is for what this session does not already hold. A question already recalled " +
+            "in this session is refused rather than repeated, and only new fact lines are returned.",
           input: {
             type: "object",
             properties: { query: { type: "string" } },
@@ -2806,16 +2952,18 @@ const HarnessPlugin = {
             additionalProperties: false,
           },
           options: direct,
-          execute: async (input: Rec) => ({
-            content: (await recallFacts(String(input?.query ?? ""), directory)) || NO_FACTS,
+          execute: async (input: Rec, context?: Rec) => ({
+            content: (await recallFacts(String(input?.query ?? ""), directory,
+              String(context?.sessionID ?? ""))) || NO_FACTS,
           }),
         })
 
         add({
           name: "models_status",
           description:
-            "Fast model status: available/free counts, sync age, verified strong-free pins, " +
-            "recent failures, provider quota/limits, warnings. No probes — uses cached data only.",
+            "Fast model status: available/free counts, sync age, strong free models, " +
+            "provider quota/limits, warnings. No probes — cached data only. Every agent and " +
+            "subagent inherits the session model, so there is nothing to route.",
           input: { type: "object", properties: {}, additionalProperties: false },
           options: direct,
           execute: async () => {
@@ -2838,75 +2986,21 @@ const HarnessPlugin = {
         })
 
         add({
-          name: "models_route",
-          description:
-            "Which model#variant each worker role runs on: the one model the session runs on " +
-            "(`models.model`, else `opencode.json`'s model) with each role's reasoning variant — the " +
-            "legacy tier router only when no model is configured anywhere — free/paid, " +
-            "whether the last probe actually answered (working / NOT WORKING / unchecked) and a " +
-            "fallback. Call before every stage with the roles you are about to use — stale or " +
-            "unknown pins are probed first with a real request — then pass the returned pin as the " +
-            "subagent `model` field. Never substitute another model and never dispatch a role marked " +
-            "NOT WORKING; report it blocked instead.",
-          input: {
-            type: "object",
-            properties: {
-              roles: {
-                type: "array",
-                items: { type: "string" },
-                description: "Worker roles to check (explore, quick, deep, code-reviewer, ...). Omit for all.",
-              },
-              check: {
-                type: "boolean",
-                description: "Probe stale/unknown models before answering (default true when roles are given).",
-              },
-            },
-            additionalProperties: false,
-          },
-          options: direct,
-          execute: async (input: Rec) => {
-            const roles = Array.isArray(input?.roles)
-              ? input.roles.map((r: any) => String(r)).filter(Boolean)
-              : []
-            // Best-effort usage ingest (never fatal, short timeout via runBudget).
-            await runBudget(["python3", "-m", "harness", "--root", directory, "usage", "ingest", "--quiet"], 10000).catch(() => {})
-            // `--root` precedes the subcommand (a global flag on the parser).
-            const args = ["python3", "-m", "harness", "--root", directory,
-                          "models", "route", "--json"]
-            if (roles.length) {
-              args.push("--roles", ...roles)
-              if (input?.check !== false) args.push("--check")
-            }
-            const res = await run(args)
-            const text = res.text.trim()
-            if (!text) {
-              return {
-                content:
-                  "models_route unavailable: `python3 -m harness models route` returned nothing " +
-                  "(is harness installed for python3? agents still carry their pinned models)",
-              }
-            }
-            try {
-              return { content: routeLines(JSON.parse(text)) }
-            } catch {
-              return { content: text.slice(0, 4000) }
-            }
-          },
-        })
-
-        add({
           name: "pipeline",
           description:
             "Read THIS project's effective stage plan: ordered triage/plan/build/verify/report, the " +
-            "workers for each, the owner model they run, planning triggers, council policy and spawn " +
+            "workers for each, the owner model they inherit, planning triggers and spawn " +
             "budget. Call once at task " +
             "start; the returned plan is binding — a SKIPPED stage does not run and a stage `note` " +
             "is an instruction. It reads the project's `.opencode/harness.jsonc` layer.",
           input: { type: "object", properties: {}, additionalProperties: false },
           options: direct,
-          execute: async () => {
+          execute: async (_input: Rec, context?: Rec) => {
+            // The plan names the owner model; read the live session so a TUI
+            // switch is reflected here too.
+            const env = await sessionModelEnv(context)
             const res = await run(["python3", "-m", "harness", "--root", directory,
-                                   "pipeline", "--json"])
+                                   "pipeline", "--json"], env)
             const text = res.text.trim()
             if (!text) {
               return {
@@ -2919,141 +3013,6 @@ const HarnessPlugin = {
             try {
               const doc = JSON.parse(text)
               return { content: String(doc?.summary || text).slice(0, 4000) }
-            } catch {
-              return { content: text.slice(0, 4000) }
-            }
-          },
-        })
-
-        add({
-          name: "panel_route",
-          description:
-            "Build ONE topic-scoped model panel: a 2-4 seat roster of DISTINCT upstreams " +
-            "(panel-lead/panel-peer/panel-skeptic [+ cheap panel-edge]) with model pins, " +
-            "health from real probes and a fallback per seat — two gateways serving the " +
-            "same upstream count once, and a drifted (failed/stale) pin is substituted " +
-            "under a capability rule and recorded. Returns the bundle path + seat lines: " +
-            "spawn each panelist as a subagent with its pin as the `model` field.",
-          input: {
-            type: "object",
-            properties: {
-              topic: {
-                type: "string",
-                description: "What the panel decides (e.g. 'rename-constants-plan'). Scopes the bundle file.",
-              },
-              size: {
-                type: "number",
-                description: "Seats 2-4; default 3 (4 adds the cheap panel-edge voice).",
-              },
-              roles: {
-                type: "array",
-                items: { type: "string" },
-                description: "Explicit panel roles (panel-lead, panel-peer, ...). Overrides size.",
-              },
-            },
-            additionalProperties: false,
-          },
-          options: direct,
-          execute: async (input: Rec) => {
-            const topic = String(input?.topic ?? "").trim()
-            const size = Number(input?.size ?? 0)
-            const roles = Array.isArray(input?.roles)
-              ? input.roles.map((r: any) => String(r)).filter(Boolean)
-              : []
-            // `--root` precedes the subcommand (a global flag on the parser).
-            const args = ["python3", "-m", "harness", "--root", directory,
-                          "models", "panel", "--json"]
-            if (topic) args.push("--topic", topic)
-            if (Number.isFinite(size) && size > 0) args.push("--size", String(Math.round(size)))
-            if (roles.length) args.push("--roles", ...roles)
-            // a stale-list sync plus real probes runs inside this budget
-            const res = await runBudget(args, PANEL_BUDGET_MS)
-            const text = res.text.trim()
-            if (!text) {
-              return {
-                content:
-                  "panel_route unavailable: `python3 -m harness models panel` returned nothing " +
-                  "(is harness installed for python3? routing still runs: models_route)",
-              }
-            }
-            try {
-              const bundle = JSON.parse(text)
-              if (!bundle || !Array.isArray(bundle.panel)) {
-                throw new Error("bundle payload missing a panel array")
-              }
-              return { content: panelLines(bundle, directory) }
-            } catch {
-              return { content: text.slice(0, 4000) }
-            }
-          },
-        })
-
-        add({
-          name: "council",
-          description:
-            "The model council for a topic: up to four reasoning variants of the owner-chosen " +
-            "`models.model` (lead=max, peer=high, skeptic=medium, edge=low by default), each with " +
-            "strengths, release date, context, health and a win/loss record. Call with just `topic` " +
-            "to seat the roster, spawn each seat as a subagent with its pin, collect independent " +
-            "answers, then either pass the answers as `answers` ([{role,text}]) for a blind " +
-            "cross-check — every seat scores the OTHER seats' anonymized text, one request per seat — " +
-            "or call again with one attributed vote per seat (`voter>target=win|loss|tie`). The " +
-            "recorded verdict is the decision. A fixed-model roster never retires or swaps a seat; " +
-            "a failed variant is reported, never replaced by a different model. `roles` orders the " +
-            "phase but the roster always contains every configured variant.",
-          input: {
-            type: "object",
-            properties: {
-              topic: { type: "string", description: "What the council is deciding" },
-              size: { type: "number", description: "Seats 2-4 (default 3)" },
-              votes: {
-                type: "array",
-                items: { type: "string" },
-                description: "Voter first: voter>target=win|loss|tie[:note]. Omit to just build/read the roster.",
-              },
-              roles: {
-                type: "array",
-                items: { type: "string" },
-                description: "Phase roles to use (plan: panel-lead,panel-peer; test: panel-skeptic,panel-edge); the roster keeps every configured variant.",
-              },
-              answers: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    role: { type: "string", description: "The seat that wrote this answer" },
-                    text: { type: "string", description: "That seat's answer, verbatim" },
-                  },
-                  required: ["role", "text"],
-                },
-                description: "Blind judge pass: pass each seat's answer and every other seat scores them anonymously, then the ballots are recorded automatically. For when there is no time to collect votes; costs one request per seat.",
-              },
-            },
-            required: ["topic"],
-            additionalProperties: false,
-          },
-          options: direct,
-          execute: async (input: Rec) => {
-            const topic = String(input?.topic ?? "").trim()
-            if (!topic) return { content: "council needs a topic" }
-            const args = councilArgs(directory, { ...input, topic })
-            const feed = councilAnswers(input)
-            // cold build -> up to 4 real variant probes (one per seat, 90s
-            // each worst case); a judge pass adds one score-only request per
-            // seat on top, at most two in flight, so it gets a larger ceiling
-            const res = await runBudget(args, feed ? 480000 : 420000, feed || undefined)
-            const text = res.text.trim()
-            if (!text) {
-              return {
-                content:
-                  "council unavailable: `python3 -m harness models council` returned nothing " +
-                  "(is harness installed for python3?)",
-              }
-            }
-            try {
-              const doc = JSON.parse(text)
-              if (!doc || !Array.isArray(doc.seats)) throw new Error("missing seats")
-              return { content: councilLines(doc) }
             } catch {
               return { content: text.slice(0, 4000) }
             }
@@ -3183,6 +3142,103 @@ const HarnessPlugin = {
           },
         })
 
+        // Deterministic install management: MCP servers, plugins, agent files
+        // and skills are all harness CLI operations (no model call, no probe,
+        // no opencode restart beyond the MCP reload the CLI already does).
+        // Destructive verbs need `confirm: true`, so a slip of the model costs
+        // a preview, not a deleted agent or MCP entry.
+        add({
+          name: "manage",
+          description:
+            "Manage MCP servers, plugins, agents and skills for this install without spending model " +
+            "tokens or starting servers. area=mcp: list|add|remove|prune (add takes `command` or `url`, " +
+            "`env`/`headers` as K=V objects); area=plugin: status|path|install|uninstall; " +
+            "area=agents: list|status|install|uninstall (`harness-*` files only); area=skills: list|remove. " +
+            "`global: true` targets the user config instead of the project. Destructive actions " +
+            "(remove/uninstall/prune) preview unless `confirm: true` is passed; `dry_run` forces a preview.",
+          input: {
+            type: "object",
+            properties: {
+              area: { type: "string", enum: ["mcp", "plugin", "agents", "skills"] },
+              action: { type: "string", description: "list|add|remove|prune|status|path|install|uninstall" },
+              name: { type: "string", description: "MCP server name, agent role, or skill id" },
+              command: { type: "string", description: "mcp add: local server command line" },
+              url: { type: "string", description: "mcp add: remote server URL" },
+              env: { type: "object", additionalProperties: { type: "string" } },
+              headers: { type: "object", additionalProperties: { type: "string" } },
+              global: { type: "boolean", description: "write the user config instead of the project" },
+              dry_run: { type: "boolean", description: "preview only, change nothing" },
+              confirm: { type: "boolean", description: "required to actually run a destructive action" },
+            },
+            required: ["area", "action"],
+            additionalProperties: false,
+          },
+          options: direct,
+          execute: async (input: Rec) => {
+            const area = String(input?.area ?? "").trim().toLowerCase()
+            const action = String(input?.action ?? "").trim().toLowerCase()
+            const name = String(input?.name ?? "").trim()
+            const dryRun = input?.dry_run === true
+            const confirm = input?.confirm === true
+            const global_ = input?.global === true
+            const pairs = (o: any): string[] =>
+              Object.entries(o && typeof o === "object" && !Array.isArray(o) ? o : {})
+                .map(([k, v]) => `${k}=${String(v)}`)
+            const plan: Record<string, string[]> = {
+              mcp: ["list", "add", "remove", "prune"],
+              plugin: ["status", "path", "install", "uninstall"],
+              agents: ["list", "status", "install", "uninstall"],
+              skills: ["list", "remove"],
+            }
+            if (!plan[area]) return { content: `manage: unknown area ${area || "(none)"} — use mcp|plugin|agents|skills` }
+            if (!plan[area].includes(action)) {
+              return { content: `manage: ${area} has no action ${action || "(none)"} — use ${plan[area].join("|")}` }
+            }
+            if ((area === "mcp" || area === "skills") && /remove/.test(action) && !name) {
+              return { content: `manage: ${area} ${action} needs a name` }
+            }
+            if (area === "mcp" && action === "add" && !String(input?.command ?? "").trim() && !String(input?.url ?? "").trim()) {
+              return { content: "manage: mcp add needs `command` (local) or `url` (remote)" }
+            }
+            const destructive = /remove|uninstall/.test(action) || (action === "prune" && !dryRun)
+            if (destructive && !dryRun && !confirm) {
+              const target = name ? ` ${name}` : ""
+              return {
+                content: `manage: would run ${area} ${action}${target}. Nothing changed — call again with ` +
+                  "`confirm: true` to apply it, or `dry_run: true` for the full preview.",
+              }
+            }
+            const argv = ["python3", "-m", "harness", "--root", directory]
+            if (area === "mcp") {
+              argv.push("mcp", action)
+              if (name) argv.push(name)
+              const command = String(input?.command ?? "").trim()
+              const url = String(input?.url ?? "").trim()
+              if (command) argv.push("--command", command)
+              if (url) argv.push("--url", url)
+              for (const kv of pairs(input?.env)) argv.push("--env", kv)
+              for (const kv of pairs(input?.headers)) argv.push("--header", kv)
+            } else if (area === "plugin") {
+              argv.push("plugin", action)
+            } else if (area === "agents") {
+              argv.push("agents", action)
+            } else {
+              argv.push("skills", action)
+              if (name) argv.push(name)
+            }
+            if (global_ && area !== "agents" && area !== "plugin") argv.push("--global")
+            if (dryRun) argv.push("--dry-run")
+            const res = await run(argv)
+            // A CLI failure explains itself on stderr (`skills remove: no skill
+            // named ...`); reporting only the empty stdout hid every reason.
+            const text = (res.text || res.err).trim()
+            if (!text) {
+              return { content: `manage: ${area} ${action} returned nothing${res.ok ? "" : " and failed"} (is harness installed for python3?)` }
+            }
+            return { content: `${res.ok ? "" : "exit non-zero — "}${text.slice(0, 4000)}` }
+          },
+        })
+
         // The plan tool opencode 2.x no longer has, backed by the harness todo
         // space. Extra keys a model sends (priority, id, …) are ignored rather
         // than rejected: a strict schema turns a familiar call into a failed tool.
@@ -3238,49 +3294,6 @@ const HarnessPlugin = {
             return { content: rows.map(todoLine).join("\n") }
           },
         })
-
-        // A visible countdown sleep: the sidebar's Waits row counts the stored
-        // deadline down while this sleeps, then this answers with a nudge to
-        // check the task and act. Validation answers immediately (no record, no
-        // sleep) so a bad call is a cheap correction, not a stuck wait.
-        add({
-          name: "wait",
-          description:
-            "Wait for something with a visible sidebar countdown, then check it. " +
-            "Records the wait in project state (the sidebar's Waits row counts it down), " +
-            "sleeps until the deadline without blocking the server, removes the record, " +
-            "and returns a nudge telling you to check the task's status and act on it.",
-          input: {
-            type: "object",
-            properties: {
-              label: { type: "string", description: "What is being waited on (shown in the sidebar)" },
-              timeout_s: { type: "number", description: "Seconds to wait (1..600)" },
-              hint: { type: "string", description: "What to check when the wait expires" },
-            },
-            required: ["label", "timeout_s"],
-            additionalProperties: false,
-          },
-          options: direct,
-          execute: async (input: Rec) => {
-            const label = String(input?.label ?? "").replace(/\s+/g, " ").trim().slice(0, 80)
-            if (!label) return { content: "wait needs a label — pass {label, timeout_s} with timeout_s in seconds" }
-            const raw = Number(input?.timeout_s)
-            if (!Number.isFinite(raw) || raw <= 0)
-              return { content: `wait needs timeout_s in seconds (1..${MAX_WAIT_S}) — got ${String(input?.timeout_s ?? "none")}` }
-            const secs = Math.min(MAX_WAIT_S, Math.max(1, Math.floor(raw)))
-            const hint = String(input?.hint ?? "").replace(/\s+/g, " ").trim().slice(0, 200)
-            const deadline = Date.now() + secs * 1000
-            const id = `${Date.now()}-${Math.floor(Math.random() * 1e6)}`
-            await recordWait(directory, id, label, deadline, secs * 1000)
-            try {
-              await sleep(secs * 1000)
-            } finally {
-              await clearWait(directory, id)
-            }
-            const check = hint ? hint : `the status of "${label}"`
-            return { content: `Wait "${label}" expired after ${secs}s — check ${check} and act on what you find.` }
-          },
-        })
       })
     } catch (e) {
       log(`tool registration failed: ${short(e)}`)
@@ -3304,7 +3317,7 @@ const HarnessPlugin = {
         try {
           const wid = String(event?.id ?? event?.callID ?? "")
           if (wid) CALL_SESSIONS.delete(wid)
-          await workerFinished(directory, event)
+          await workerFinished(ctx, directory, event)
         } catch {
           /* never break tool execution */
         }
@@ -3371,6 +3384,12 @@ const HarnessPlugin = {
         } catch (e) {
           // never break generation, but never fail silently either
           log(`auto-memory capture failed: ${short(e)}`)
+        }
+        try {
+          // Same payload: what this session can already see is what recall must skip.
+          recallNoteContext(String(event?.sessionID ?? ""), event?.messages)
+        } catch (e) {
+          log(`recall context note failed: ${short(e)}`)
         }
       })
     } catch (e) {

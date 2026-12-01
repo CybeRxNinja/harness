@@ -1,7 +1,7 @@
 // Harness CLI plugin for the opencode TUI.
 //
 // It fills opencode's EXISTING side panel (the `sidebar.content` slot) with a
-// stats/info panel — Window, Tokens, Models, Pipeline, Todo, Workers, Waits,
+// stats/info panel — Window, Tokens, Models, Pipeline, Todo, Workers,
 // Skills, Agents, Memory — and nothing else moves: no routes, no docked overlay, no replaced
 // slots. It is
 // built to read as part of opencode rather than bolted onto it:
@@ -14,7 +14,7 @@
 //   * same numbers as opencode's readout (total tokens = in+out+reasoning+
 //     cache read+write; window % = LAST assistant message / model.limit.context,
 //     opencode's own header rule) — and the usage totals plus the Models steps
-//     cover this session's `task` subagent sessions too: a child runs as a
+//     cover this session's `subagent` child sessions too: a child runs as a
 //     SEPARATE Session.Info with its own tokens, discovered via
 //     `session.sync(sid, {children:true})` + `session.family(sid)` — the same
 //     set opencode's own `session.cost` sums. The Window stays this-session:
@@ -42,16 +42,12 @@
 //     `todos` table the server half's `todowrite` writes), and falls back to
 //     the newest list in that space. Degrades to "none" on schema drift.
 //   * The Workers row reads the RLM pool out of the same DB (`workers`), keyed
-//     by PROJECT — `task` workers are project rows, not session rows, so a
+//     by PROJECT — `subagent` workers are project rows, not session rows, so a
 //     worker is not this session's. It shows the persisted status plus the
-//     last update; a row the server sweep retired to `timeout` keeps its age,
-//     so the flip reads as history — while the active count covers only
-//     queued/running rows. The authoritative stale verdict stays `harness doctor`'s.
-//   * The Waits row reads the `wait` tool's countdowns out of the same DB
-//     (`waits`: label + deadline + total_ms), PROJECT-wide like Workers. It auto-expands
-//     while any wait is pending and hides when none is. The countdown ticks
-//     every second at render time (a 1s `rev` bump over the stored deadlines —
-//     no DB read per tick); rows without a total keep the plain text form.
+//     last update; a background child keeps the row `running` until it reports
+//     idle, a row the server sweep retired to `timeout` keeps its age, and the
+//     active count covers only queued/running rows. The authoritative stale
+//     verdict stays `harness doctor`'s.
 //   * `ctx.keymap.layer(...)` throws "Keymap.Provider is missing" unless it is
 //     called from inside a slot's render component, so commands are registered
 //     from the `app` slot (the pattern the CLI-plugin docs use).
@@ -81,7 +77,7 @@ const POLL_MS = 8000
  * poll alone, so its Context numbers trailed opencode's own by up to 8s; the
  * fast path closes that to one tick (see the change probe below) and the 8s
  * poll stays as the slow safety net. It is the SAME interval, re-ticked: net
- * timer count is unchanged (one poll + the Waits tick).
+ * timer count is unchanged (one poll).
  */
 const FAST_MS = 500
 /** Fast ticks per unconditional net pass — keeps the old 8s cadence exact. */
@@ -111,7 +107,7 @@ const DETAIL_LIMIT = 5
 /**
  * Animation frame period. Deliberately slow: this is a stats panel, so one
  * moving cell should read as "live", not as a loading spinner. The tick only
- * runs while something is worth watching (a row is open, a worker/wait is
+ * runs while something is worth watching (a row is open, a worker is
  * active or a read is in flight) and stands down entirely off-screen — an
  * idle, collapsed panel never repaints for the animation's sake.
  */
@@ -197,32 +193,6 @@ function age(updated: unknown): string {
   if (secs < 48 * 3600) return `${Math.round(secs / 3600)}h`
   return `${Math.round(secs / 86400)}d`
 }
-
-/**
- * "time left" for a wait row, from its `deadline` epoch MILLISECONDS (the
- * server half's `wait` tool stores Date.now() + timeout_s * 1000 — not the
- * workers' epoch seconds above). Past-due reads as "due": the record is
- * removed on expiry, so this only covers the race between the last poll and
- * the delete. Remainders are zero-padded so the column stays put at ~44 wide.
- */
-function left(deadline: unknown): string {
-  const ms = Number(deadline ?? 0) - Date.now()
-  if (!Number.isFinite(ms) || ms <= 0) return "due"
-  const s = Math.ceil(ms / 1000)
-  if (s < 60) return `${s}s`
-  const m = Math.floor(s / 60)
-  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`
-  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`
-}
-
-/**
- * Grace past the deadline during which a row still reads as "due": the server
- * half removes the record on expiry, so this only covers the race between the
- * last poll and the delete. Rows older than this are hidden outright (see
- * readProjectState) — a killed wait whose row was never removed can never
- * linger in the panel past this.
- */
-const WAIT_GRACE_MS = 5000
 
 /**
  * opencode's skill store namespaces the seeded skills (`harness-spec-driven-
@@ -638,7 +608,6 @@ const ACCENT: Record<string, string> = {
   pipeline: "#8bd75f",
   todo: "#5fd75f",
   workers: "#ffd75f",
-  waits: "#ff9f5f",
   files: "#5fd7a7",
   skills: "#5fd7ff",
   agents: "#7dd3fc",
@@ -667,31 +636,6 @@ function explorerCmd(path: string, platform?: string): string[] {
   if (os === "darwin") return ["open", dir]
   if (os === "win32") return ["explorer.exe", dir]
   return ["xdg-open", dir]
-}
-
-/**
- * Elapsed/total share of a wait row for its progress bar, reusing bar() (the
- * Window usage-bar precedent): 0% at record time, 100% at deadline. Returns
- * -1 when the row carries no usable total — pre-migration rows or a drifted
- * table — so the caller falls back to the current text form.
- */
-function waitPct(row: Rec): number {
-  const total = Number(row?.total ?? row?.total_ms ?? 0)
-  const deadline = Number(row?.deadline ?? 0)
-  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(deadline) || deadline <= 0) return -1
-  const elapsed = total - Math.max(0, deadline - Date.now())
-  return Math.max(0, Math.min(100, (elapsed / total) * 100))
-}
-
-/**
- * Trailing cell of a wait row. Without a total it is the old ` left` (the
- * fallback is byte-identical); with one the 8-cell bar replaces the word —
- * 5 cells saved toward the 32-col detail budget — reading `◐ demo · 28s ██░░`.
- */
-function waitTail(row: Rec): string {
-  const pct = waitPct(row)
-  if (pct < 0) return " left"
-  return ` ${bar(pct, 8)}`
 }
 
 /**
@@ -824,7 +768,7 @@ function settle(p: any, ms: number): Promise<boolean> {
 
 /**
  * This session plus its DIRECT subagent sessions, plus how many children were
- * left out past FAM_CAP. The `task` tool's children run as SEPARATE opencode
+ * left out past FAM_CAP. The `subagent` tool's children run as SEPARATE opencode
  * sessions with their own `tokens`/`cost` rows, so a readout built from
  * `session.get(sid)` alone dropped everything the workers spent — the "tokens
  * do not account for the sub-agents" bug.
@@ -915,15 +859,19 @@ function pipelineLines(doc: Rec): string[] {
   const source = doc?.sources?.project ? "project"
     : doc?.sources?.user ? "user" : "defaults"
   const lines = [`source ${source} · spawns ${Number(doc?.max_spawns ?? 0)}`]
-  // The owner's one model choice is part of the plan (every worker runs it at
-  // the role's variant). Keeping it in the row is what makes a `models.model`
-  // change visible: the config stamp already covers that file, so the next
-  // pass re-reads the document rather than serving the old plan.
+  // The owner's one model choice is part of the plan (every worker inherits
+  // it). Keeping it in the row is what makes a `models.model` change visible:
+  // the config stamp already covers that file, so the next pass re-reads the
+  // document rather than serving the old plan.
   const model = String(doc?.model ?? "").trim()
-  lines.push(model ? `model ${wcut(model, 34)}` : "model auto (tier router)")
+  lines.push(model ? `model ${wcut(model, 34)}` : "model unresolved")
   // Panel roles are prefixed with their stage; dropping that prefix is what
   // keeps the plan stage's two workers inside one row (`consultant+reviewer`).
+  // The document carries dispatch ids (`harness-plan-consultant`); strip the
+  // namespace for the 44-column panel, then the stage prefix so the plan pair
+  // fits one row (`consultant+reviewer`).
   const names = (list: unknown[]) => list.map(String)
+    .map((n) => n.replace(/^harness-/, ""))
     .map((n) => n.replace(/^plan-/, "")).join("+")
   for (const s of stages) {
     const id = String(s?.id ?? "?")
@@ -932,14 +880,13 @@ function pipelineLines(doc: Rec): string[] {
       lines.push(`${order} ${id} · skipped`)
       continue
     }
-    let line = `${order} ${id} · ` + (Array.isArray(s?.workers) && s.workers.length
-      ? names(s.workers) : "no spawn")
-    if (Array.isArray(s?.optional) && s.optional.length) line += ` (+${names(s.optional)})`
+    const crew = Array.isArray(s?.dispatch) && s.dispatch.length ? s.dispatch : s?.workers
+    const opt = Array.isArray(s?.optional_dispatch) && s.optional_dispatch.length
+      ? s.optional_dispatch : s?.optional
+    let line = `${order} ${id} · ` + (Array.isArray(crew) && crew.length
+      ? names(crew) : "no spawn")
+    if (Array.isArray(opt) && opt.length) line += ` (+${names(opt)})`
     lines.push(line)
-  }
-  const council = (plan: Rec | undefined): string => {
-    const c = plan?.council
-    return c === false ? "off" : c === true ? "always" : "auto"
   }
   const plan = stages.find((s) => String(s?.id) === "plan")
   const triggers = (Array.isArray(doc?.plan_when) ? doc.plan_when : [])
@@ -947,11 +894,11 @@ function pipelineLines(doc: Rec): string[] {
   if (plan?.enabled === false) {
     lines.push("plan off")
   } else if (plan?.enabled === true) {
-    lines.push(`plan always · council ${council(plan)}`)
+    lines.push("plan always")
   } else if (!triggers.length) {
     lines.push("plan never automatic")
   } else {
-    lines.push(`plan auto · council ${council(plan)}`)
+    lines.push("plan auto")
     const rest = triggers.length > 2 ? ` (+${triggers.length - 2})` : ""
     lines.push(`when ${triggers.slice(0, 2).join(", ")}${rest}`)
   }
@@ -1068,7 +1015,7 @@ const HarnessTui = {
     // Reactive view state. storage.memory is a reactive [store, update] pair:
     // clicking a row writes to it and the sidebar repaints. Without it the panel
     // still renders, just cannot expand rows.
-    let view: Rec = { ...defaultSections(), sessionID: "", skills: 0, agents: 0, todos: 0, models: 0, waits: 0 }
+    let view: Rec = { ...defaultSections(), sessionID: "", skills: 0, agents: 0, todos: 0, models: 0 }
     let setView: ((fn: (draft: Rec) => void) => void) | null = null
     try {
       const pair = ctx.storage?.memory?.(STATE, { initial: { ...defaultSections() } })
@@ -1217,9 +1164,6 @@ const HarnessTui = {
       pipelineValue: "",
       workers: [] as string[],
       workersActive: 0,
-      waits: [] as string[],
-      waitRows: [] as Rec[],
-      waitSig: "",
       lastSkill: "",
       lastCompaction: "",
       lastRisk: "",
@@ -1360,7 +1304,7 @@ const HarnessTui = {
      *   * this session's tokens/cost/model/agent + family size — the Tokens
      *     row, the footer chip and a subagent's arrival;
      *   * the state DB's mtime+size, file AND -wal (WAL writes land there), so
-     *     a todo/worker/wait/fact write shows up without opening the DB.
+     *     a todo/worker/fact write shows up without opening the DB.
      *
      * Deliberately NOT a full substitute for a load: it reads no row bodies, so
      * an edit to an OLDER assistant row (a retried step's cost) can slip past
@@ -1410,26 +1354,21 @@ const HarnessTui = {
 
     /**
      * Everything the panel reads off disk, in ONE read-only open of the project
-     * state DB: the todo space, the worker pool, the wait countdowns and the
-     * fact store.
+     * state DB: the todo space, the worker pool and the fact store.
      *
      * Todos: this session's list wins; with none, the newest list in the project
      * stands in, so the row shows the plan the project is following rather than a
      * dead "0 items". Workers: PROJECT-wide on purpose — the server half writes
-     * a row when the `task` tool starts a worker, so a worker belongs to the
+     * a row when the `subagent` tool starts a worker, so a worker belongs to the
      * project, not to whichever opencode session asked for it.
-     * Waits: PROJECT-wide like workers — a countdown belongs to the project, not
-     * to the session that started it. `waitSig` is the STABLE identity (label +
-     * deadline, not the ticking countdown) so a manual collapse sticks while the
-     * same waits are pending, exactly like the todo signature below.
      *
      * Each query is guarded alone: a drifted schema costs that one section.
      */
 
     /**
      * Count values for the next state-DB open to reuse instead of scanning, or
-     * null when it must scan. The fast path's DB opens — a todo tick, a worker
-     * transition, a wait add each move the stamp — re-read the ROWS but not the
+     * null when it must scan. The fast path's DB opens — a todo tick or a
+     * worker transition moves the stamp — re-read the ROWS but not the
      * two full-table COUNT(*) scans below: those are held for POLL_MS on the
      * view (`countsAt`, written by load's patch), so one net pass pays for one
      * pair of scans instead of one scan per open. Module scope because the
@@ -1475,9 +1414,6 @@ const HarnessTui = {
         notesCount: 0,
         workers: [] as string[],
         workersActive: 0,
-        waits: [] as string[],
-        waitRows: [] as Rec[],
-        waitSig: "",
         lastSkill: "",
         lastCompaction: "",
         lastRisk: "",
@@ -1545,44 +1481,6 @@ const HarnessTui = {
             })
           } catch {
             /* no workers table yet */
-          }
-          try {
-            // The `wait` tool's countdown rows, soonest deadline first. Rows
-            // past the deadline plus a small grace are hidden outright: the
-            // record is removed on expiry, so anything still past-due here is
-            // a killed wait whose delete never ran — it must never linger in
-            // the panel (the sweep in the server half removes it on the next
-            // touch of the table). The display ticks every second at render time
-            // (see liveWaits) but the signature below does not, so a manual
-            // collapse survives the countdown.
-            // total_ms is new (the server half migrates old DBs best-effort):
-            // read it when present, fall back to label+deadline when absent —
-            // rows without totals keep the current text form (see waitTail).
-            let wrows: Rec[]
-            try {
-              wrows = (
-                db.query("SELECT label, deadline, total_ms AS total FROM waits ORDER BY deadline LIMIT ?").all(
-                  ROW_LIMIT,
-                ) as Rec[]
-              ).filter((r) => Number(r?.deadline ?? 0) > Date.now() - WAIT_GRACE_MS)
-            } catch {
-              wrows = (
-                db.query("SELECT label, deadline FROM waits ORDER BY deadline LIMIT ?").all(ROW_LIMIT) as Rec[]
-              ).filter((r) => Number(r?.deadline ?? 0) > Date.now() - WAIT_GRACE_MS)
-            }
-            out.waitRows = wrows.map((r) => ({
-              label: String(r?.label ?? ""),
-              deadline: Number(r?.deadline ?? 0),
-              total: Number((r as Rec)?.total ?? 0) || 0,
-            }))
-            out.waitSig = wrows.map((r) => `${String(r?.label ?? "")}~${Number(r?.deadline ?? 0)}`).join("\u0001")
-            // Every row opens with the live mark, like the todo/worker marks
-            // above: one icon in a stable column, never bare text. The tail
-            // is the live countdown plus, when the row carries a total, its
-            // elapsed/total bar — without one it is the old text (see waitTail).
-            out.waits = wrows.map((r) => `◐ ${wcut(r?.label, 15)} · ${left(r?.deadline)}${waitTail(r)}`)
-          } catch {
-            /* no waits table yet */
           }
           try {
             if (held) {
@@ -1838,21 +1736,6 @@ const HarnessTui = {
     }
 
     /**
-     * Waits detail lines recomputed at RENDER time from the stored deadlines,
-     * so the 1s tick below (a bare `rev` bump) shows a live countdown with no
-     * DB read. Same shape as the load-time rows in readProjectState — those
-     * stay the count source and the no-row fallback (waitRows is always set
-     * alongside them, but a drifted shape must still render something).
-     */
-    const liveWaits = (): string[] => {
-      const rows = Array.isArray(data.waitRows) ? data.waitRows : null
-      if (!rows) return data.waits
-      return rows
-        .filter((r: Rec) => Number(r?.deadline ?? 0) > Date.now() - WAIT_GRACE_MS)
-        .map((r: Rec) => `◐ ${wcut(r?.label, 15)} · ${left(r?.deadline)}${waitTail(r)}`)
-    }
-
-    /**
      * One pass over every source. `full` re-runs the slow location stores; the
      * fast path (see the probe) passes `{sync:false, db}` instead, because the
      * message store is already live from opencode's own event stream and the
@@ -1896,7 +1779,7 @@ const HarnessTui = {
         data.agent = String(session?.agent ?? "")
         data.model = modelId(session?.model)
         // Usage = THIS session plus every subagent it spawned. `session.get`
-        // returns one row and each `task` child is its own session with its own
+        // returns one row and each `subagent` child is its own session with its own
         // tokens, so summing the family is what makes the Tokens row, the footer
         // chip and the Models totals account for the workers at all.
         let merged: Rec | null = null
@@ -2005,7 +1888,7 @@ const HarnessTui = {
         if (opts.db !== false) {
           // The two full-table COUNT(*) scans inside are the only O(rows)
           // reads in the open, and the open can be triggered by ANY pass:
-          // every todo tick, worker transition or wait add moves the DB stamp
+          // every todo tick or worker transition moves the DB stamp
           // and pulls the fast path into one. The values move slowly, so hold
           // them on the view with a timestamp and refresh only when POLL_MS
           // (the 8s net pass) has passed — same numbers, one scan per net
@@ -2025,9 +1908,6 @@ const HarnessTui = {
           data.notesCount = state.notesCount
           data.workers = state.workers
           data.workersActive = state.workersActive
-          data.waits = state.waits
-          data.waitRows = state.waitRows
-          data.waitSig = state.waitSig
           data.lastSkill = state.lastSkill
           data.lastCompaction = state.lastCompaction
           data.lastRisk = state.lastRisk
@@ -2111,7 +1991,7 @@ const HarnessTui = {
         // this cannot happen before the reads)
         if (sessionID) {
           // {children:true}: fetch this session AND its subagent sessions in one
-          // round trip — a `task` child is a separate Session.Info with its own
+          // round trip — a `subagent` child is a separate Session.Info with its own
           // tokens, and until discovery lands, the Tokens row, the chip's $/tok
           // and opencode's own `session.cost` all miss what the workers spent.
           // Network round trips: the fast path leaves them to the net poll,
@@ -2162,7 +2042,6 @@ const HarnessTui = {
           d.todosProject = data.todosFromProject
           d.workersActive = data.workersActive
           d.workers = data.workers.length
-          d.waits = data.waits.length
           d.models = data.steps.filter((s: Rec) => s.kind === "row").length
           // Providers the session actually ROUTED through: the store-wide
           // count ("6 providers" installed, 3 used) read as wrong data.
@@ -2183,20 +2062,8 @@ const HarnessTui = {
           d.scanned = scanned
           // Todos do NOT auto-expand. opencode ships its own todo UI now, and
           // two lists opening at once is noise: this row stays a count unless
-          // the user opens it (the waits row still opens itself — it is a
-          // countdown, not a second copy of the host's plan).
+          // the user opens it.
           d.todoSig = data.todos.join("\u0000")
-          // A wait that appears or changes opens its own row while anything
-          // is pending; when none is, the row leaves `open` so the footer
-          // count stays honest (the row itself hides on `waits`, below).
-          const waitSig = String(data.waitSig ?? "")
-          if (waitSig !== (d.waitSig ?? "")) {
-            d.waitSig = waitSig
-            const open = new Set<string>(Array.isArray(d.open) ? d.open : [])
-            if (waitSig) open.add("waits")
-            else open.delete("waits")
-            d.open = [...open]
-          }
           // Surface a load failure in the panel itself: cli-side console.error
           // does not reach opencode's log, so a silent catch would leave only
           // an empty-looking panel to debug.
@@ -2207,10 +2074,6 @@ const HarnessTui = {
           // freshly loaded stats.
           d.rev = Number(d.rev ?? 0) + 1
         })
-        // Reconcile the 1s Waits tick with the rows just read: it starts when
-        // a wait is pending and stops (with one cheap reconciling pass) when
-        // none is — never a dangling timer past the last deadline.
-        ensureWaitTick()
         wake(2400)
         loading = false
         if (pendingFull) {
@@ -2285,8 +2148,8 @@ const HarnessTui = {
 
     /**
      * Is a frame worth drawing right now? Only while someone is looking at
-     * something that moves: a row is open, a read is in flight, a worker or a
-     * wait is live, or a click/load just woke the panel. A collapsed idle
+     * something that moves: a row is open, a read is in flight, a worker is
+     * live, or a click/load just woke the panel. A collapsed idle
      * panel stays byte-identical between polls — the animation is a reaction,
      * never a background bill. Same off-screen stand-down as the poll.
      */
@@ -2296,7 +2159,6 @@ const HarnessTui = {
       if (view.scanning) return true
       if (Date.now() < animUntil) return true
       if (Number(view.workersActive ?? 0) > 0) return true
-      if (Number(view.waits ?? 0) > 0) return true
       return false
     }
     let animTimer: any = null
@@ -2312,58 +2174,6 @@ const HarnessTui = {
       }, ANIM_MS)
     } catch (e) {
       log(`animation tick unavailable: ${short(e)}`)
-    }
-
-    // The Waits countdown ticks between host repaints: the poll above is what
-    // refreshes the rows, so a `28s left` label sat stale until the next pass.
-    // This 1s timer only bumps `rev` — the Waits detail lines recompute
-    // left() from the stored deadlines on every render (see liveWaits), so a
-    // bump is a fresh countdown with no DB read. It runs only while an
-    // unexpired wait exists and clears itself when none remains; like the
-    // poll it stands down when the panel is off-screen, and it is released
-    // with the plugin (see the cleanup below). setInterval is the same
-    // primitive the poll above already relies on in this host.
-    let tickTimer: any = null
-    const waitAlive = (): boolean =>
-      (Array.isArray(data.waitRows) ? data.waitRows : []).some(
-        (r: Rec) => Number(r?.deadline ?? 0) > Date.now() - WAIT_GRACE_MS,
-      )
-    const stopWaitTick = () => {
-      if (tickTimer !== null) {
-        try {
-          clearInterval(tickTimer)
-        } catch {
-          /* already released */
-        }
-        tickTimer = null
-      }
-    }
-    const ensureWaitTick = () => {
-      if (!waitAlive()) {
-        // Rows just drained: one cheap pass reconciles the count and leaves
-        // `open`, instead of waiting up to POLL_MS with a stale row on screen.
-        if (tickTimer !== null) {
-          stopWaitTick()
-          void load()
-        }
-        return
-      }
-      if (tickTimer !== null) return
-      try {
-        tickTimer = setInterval(() => {
-          if (!waitAlive()) {
-            stopWaitTick()
-            void load()
-            return
-          }
-          if (lastRender === 0 || Date.now() - lastRender > POLL_MS * 4) return
-          patch((d) => {
-            d.rev = Number(d.rev ?? 0) + 1
-          })
-        }, 1000)
-      } catch (e) {
-        log(`wait tick unavailable: ${short(e)}`)
-      }
     }
 
     const toggleSidebar = () => {
@@ -2733,7 +2543,7 @@ const HarnessTui = {
             /**
              * The ONE actionable thing to do next — derived ONLY from what this
              * panel already reads (view.note / data.todos / contextLimit+pct /
-             * view.waits / view.workersActive), so it costs no new read, query,
+             * view.workersActive), so it costs no new read, query,
              * import, or poll. A deterministic priority ladder, first match wins;
              * side-effect free — it BUILDS the action thunk, the Next row runs it
              * on click. Returns null when no signal applies, so the row hides
@@ -2760,15 +2570,7 @@ const HarnessTui = {
               if (data.contextLimit > 0 && pct() >= 80) {
                 return { text: `compact soon — ${pct()}% used`, action: suggestCompact }
               }
-              // 4. pending waits -> open the Waits row.
-              const waits = Number(view.waits ?? 0) || 0
-              if (waits > 0) {
-                return {
-                  text: `${waits} wait${waits === 1 ? "" : "s"} pending`,
-                  action: () => openRow("waits"),
-                }
-              }
-              // 5. active workers -> open the Workers row.
+              // 4. active workers -> open the Workers row.
               const workers = Number(view.workersActive ?? 0) || 0
               if (workers > 0) {
                 return {
@@ -3057,7 +2859,7 @@ const HarnessTui = {
                   tone={(l) => (l.startsWith("●") ? ok : l.startsWith("◐") ? warn : l.startsWith("○") ? th.muted : l.startsWith("✕") ? bad : th.muted)}
                 />
                 {/* Project-wide, unlike the rows above: the server half records a
-                    worker when the `task` tool starts it, so the pool belongs to
+                    worker when the `subagent` tool starts it, so the pool belongs to
                     the project, not to this session. */}
                 <Row
                   id="workers"
@@ -3099,49 +2901,6 @@ const HarnessTui = {
                     if (j < 0) return segs([[l, th.muted]])
                     return segs([[mark + " ", markFg], [rest.slice(0, j), th.muted], [rest.slice(j), th.muted]])
                   }}
-                />
-                {/* Project-wide like Workers above: a countdown belongs to the
-                    project, not to whichever session started it. Hidden while
-                    empty, auto-expanded while anything is pending (see load). */}
-                <Row
-                  id="waits"
-                  icon="◔"
-                  accent={ACCENT.waits}
-                  label="Waits"
-                  value={() => {
-                    void view.rev
-                    const n = view.waits ?? 0
-                    return n === 1 ? "1 waiting" : `${n} waiting`
-                  }}
-                  valueFg={() => {
-                    void view.rev
-                    void view.frame
-                    return Number(view.frame ?? 0) % 2 ? ACCENT.waits : mixHex(ACCENT.waits, "#000000", 0.45)
-                  }}
-                  hide={() => {
-                    void view.rev
-                    return !(view.waits ?? 0)
-                  }}
-                  lines={() => {
-                    void view.rev
-                    return liveWaits()
-                  }}
-                  // The live mark and the countdown carry the accent; the label
-                  // stays quiet so a long name cannot outshine its deadline.
-                  lineParts={(l) => {
-                    const head = l.slice(0, 2)
-                    const rest = l.slice(2)
-                    const i = rest.indexOf(" · ")
-                    if (head !== "◐ ") return segs([[l, th.muted]])
-                    return i < 0
-                      ? segs([[head, ACCENT.waits], [rest, th.muted]])
-                      : segs([
-                          [head, ACCENT.waits],
-                          [rest.slice(0, i), th.muted],
-                          [rest.slice(i), ACCENT.waits],
-                        ])
-                  }}
-                  empty="(no waits pending)"
                 />
                 <Row
                   id="files"
@@ -3436,7 +3195,6 @@ const HarnessTui = {
       } catch {
         /* already fired */
       }
-      stopWaitTick()
     }
   },
 }
@@ -3446,8 +3204,7 @@ const HarnessTui = {
  * once) plus the counters the rows render. `rev` is bumped on every load to
  * trigger a repaint; `scanning` is the placeholder flag (reactive, never a
  * plain var); `todoSig` is the todo list last seen (the row does not open
- * itself — opencode has its own todo UI), `waitSig` the wait set the row last
- * reacted to.
+ * itself — opencode has its own todo UI).
  */
 function defaultSections(): Rec {
   // `frame` is the animation clock the rows read (see ANIM_MS): a plain

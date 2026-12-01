@@ -17,17 +17,30 @@ from .paths import opencode_default_model, project_config_file, state_file
 from .pipeline import DEFAULT_PIPELINE, effective as _pipeline_plan
 
 USER_ONLY_KEYS = ("secrets", "token", "trusted_project_dirs", "mcp_env_allowlist", "security")
+# Keys that belonged to the retired model router. They are stripped on load
+# (an old config keeps working) and refused on write (a new one cannot set a
+# knob nothing reads).
+REMOVED_MODEL_KEYS = ("routes", "pin_agents", "council", "prefer_free",
+                      "fallback_to_verified", "health_ttl_s",
+                      "check_timeout_s", "check_candidates", "judge_timeout_s")
 
 
 def owner_model(cfg: dict) -> tuple[str, str]:
     """The ONE model this session runs on, and where the choice came from.
 
     `models.model` when set; otherwise the user's `HARNESS_MODEL`; otherwise
-    the `model` opencode itself runs with. Routing keeps that model for every
-    role and varies only the reasoning variant, so a worker is never silently
-    moved to a different model than the orchestrator. (`"", ""` means no
-    model exists anywhere and the legacy tier router applies.)
+    the `model` opencode itself runs with. Every harness agent and subagent
+    inherits it — there is no per-role routing. (`"", ""` means no model is
+    configured anywhere.)
     """
+    # The live session's selected model is the strongest signal: the user can
+    # switch models in the TUI without editing opencode.json, and every
+    # subagent must follow that choice. The plugin reads it from opencode's
+    # session row and passes it here; a bare CLI route has no session and falls
+    # through to the configured model.
+    session = os.environ.get("HARNESS_SESSION_MODEL", "").strip()
+    if session:
+        return session, "session"
     explicit = str(((cfg or {}).get("models") or {}).get("model") or "").strip()
     if explicit:
         return explicit, "models.model"
@@ -58,59 +71,23 @@ DEFAULT_CONFIG: dict = {
     "memory": {"enabled": True, "cap_lines": 200, "retention_days": 30,
                "max_facts": 2000},
     "mcp": {"servers": {}},
-    # Worker routing. `model` is the ONE model the owner chose; every role uses
-    # it and only the reasoning variant changes. Empty means "the model this
-    # session already runs on" (opencode.json's `model`, or HARNESS_MODEL) —
-    # the legacy tier router applies only when no model is configured anywhere.
-    # A role may still override the model itself with
-    # models.routes.<role>.model. Generated agent files carry NO `model:` by
-    # default: the orchestrator passes `model: <pin>` on every task/subagent
-    # dispatch, after a fresh models_route. `pin_agents: true` is the opt-in
-    # fallback for clients that cannot pass a per-call model.
+    # The ONE model every agent inherits. Empty means "the model this session
+    # already runs on" (opencode.json's `model`, or HARNESS_MODEL). There is no
+    # per-role routing and no model pinning: agent files carry no `model:` and
+    # the orchestrator never passes one on a dispatch, so a worker can never
+    # run a different model than the orchestrator.
     "models": {
         "model": "",
-        "prefer_free": True,
-        "pin_agents": False,
-        "fallback_to_verified": True,
-        "health_ttl_s": 1800,
-        "check_timeout_s": 90,
-        "check_candidates": 3,
-        # one score-only request per council seat in a blind judge pass
-        "judge_timeout_s": 120,
-        # the variant council: 2-4 seats, each a different reasoning variant of
-        # models.model (the variant comes from each panel role's route).
-        "council": {"size": 3},
-        # the model panel re-syncs at most this often (6h) when one is built
+        # the model list re-syncs at most this often (6h)
         "sync_ttl_s": 21600,
         # usage ledger retention (tokens/cost only — never message text)
         "usage_days": 7,
         "usage_ledger_cap": 20000,
-        "routes": {
-            "explore": {"tier": "cheap", "variant": "low"},
-            "librarian": {"tier": "cheap", "variant": "low"},
-            "quick": {"tier": "cheap", "variant": "low"},
-            "general": {"tier": "mid", "variant": "medium"},
-            "debugger": {"tier": "strong", "variant": "high"},
-            "test-engineer": {"tier": "mid", "variant": "medium"},
-            "code-reviewer": {"tier": "strong", "variant": "high"},
-            "security-auditor": {"tier": "strong", "variant": "high"},
-            "plan-consultant": {"tier": "strong", "variant": "high"},
-            "plan-reviewer": {"tier": "strong", "variant": "high"},
-            "deep": {"tier": "strong", "variant": "high"},
-            # Panel roles (one panelist each, distinct upstreams). A lead to
-            # chair the topic, a peer at mid to reason about the code path,
-            # a skeptic to attack the plan, and an optional cheap edge voice.
-            # The same variants also define the council's 4 variant seats.
-            "panel-lead": {"tier": "strong", "variant": "max"},
-            "panel-peer": {"tier": "mid", "variant": "high"},
-            "panel-skeptic": {"tier": "strong", "variant": "medium"},
-            "panel-edge": {"tier": "cheap", "variant": "low"},
-        },
     },
     # The per-project stage plan the orchestrator reads at task start. The
     # five ids are semantic and always run in this order; a project layer may
     # disable a stage, change its workers, narrow the planning triggers, set
-    # the council policy and cap the spawn budget. See harness/pipeline.py.
+    # and cap the spawn budget. See harness/pipeline.py.
     "pipeline": DEFAULT_PIPELINE,
     "security": {"shell_allowlist": ["git", "pytest", "python", "python3", "npm",
                                       "npx", "rg", "grep", "ls", "cat", "bun",
@@ -199,6 +176,10 @@ def load_config(project_dir: str | Path = ".") -> tuple[dict, dict]:
     # env overrides (non-secret routing prefs only)
     if os.environ.get("HARNESS_MODEL"):
         cfg["model_profile"] = os.environ["HARNESS_MODEL"]
+    models = cfg.get("models")
+    if isinstance(models, dict):
+        for key in REMOVED_MODEL_KEYS:
+            models.pop(key, None)
     return cfg, info
 
 
@@ -281,36 +262,18 @@ def _validate(cfg: dict) -> None:
     models = cfg.get("models") or {}
     if not isinstance(models, dict):
         raise ValueError("models must be an object")
+    for key in REMOVED_MODEL_KEYS:
+        if key in models:
+            raise ValueError(f"models.{key} was removed with the model router: "
+                             "every agent inherits the session model")
     chosen = models.get("model")
     if chosen not in (None, ""):
         if not isinstance(chosen, str) or "/" not in chosen:
             raise ValueError("models.model must be a provider/model id")
-    council = models.get("council") or {}
-    if not isinstance(council, dict):
-        raise ValueError("models.council must be an object")
-    if "size" in council:
-        if not isinstance(council["size"], int) or not 2 <= council["size"] <= 4:
-            raise ValueError("models.council.size must be an int from 2 to 4")
     # The stage plan is validated through the same resolver the CLI and the
     # plugin read, so a bad project override fails the write, not the session.
     _pipeline_plan(cfg)
-    routes = models.get("routes") or {}
-    if not isinstance(routes, dict):
-        raise ValueError("models.routes must be an object of role -> {tier|model}")
-    for role, spec in routes.items():
-        if not isinstance(spec, dict):
-            raise ValueError(f"models.routes.{role} must be an object")
-        tier = spec.get("tier")
-        if tier is not None and tier not in ("cheap", "mid", "strong"):
-            raise ValueError(f"models.routes.{role}.tier must be cheap|mid|strong")
-        model = spec.get("model")
-        if model is not None and "/" not in str(model):
-            raise ValueError(f"models.routes.{role}.model must be provider/model")
-        variant = spec.get("variant")
-        if variant is not None and not isinstance(variant, str):
-            raise ValueError(f"models.routes.{role}.variant must be a string")
-    for key in ("health_ttl_s", "check_timeout_s", "check_candidates", "sync_ttl_s",
-                "judge_timeout_s", "usage_days", "usage_ledger_cap"):
+    for key in ("sync_ttl_s", "usage_days", "usage_ledger_cap"):
         if key in models and not isinstance(models[key], int):
             raise ValueError(f"models.{key} must be an int")
 

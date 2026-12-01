@@ -87,7 +87,7 @@ def test_every_row_has_an_icon_and_a_literal_hex_accent():
     start = tui.index("const ACCENT: Record<string, string> = {")
     block = tui[start:tui.index("\n}", start)]
     pairs = dict(re.findall(r'(\w+): "(#[0-9a-fA-F]{6})"', block))
-    rows = ("next", "window", "tokens", "models", "pipeline", "todo", "workers", "waits", "files", "skills", "agents", "memory")
+    rows = ("next", "window", "tokens", "models", "pipeline", "todo", "workers", "files", "skills", "agents", "memory")
     assert set(rows) <= set(pairs), f"missing accents: {set(rows) - set(pairs)}"
     for row_id in rows:
         region = _row(tui, row_id)
@@ -104,7 +104,7 @@ def test_animation_frame_clock_is_gated_and_released():
     """A frame tick that repaints only while something moves, and is cleared."""
     tui = _tui_text()
     assert "const ANIM_MS = 420" in tui
-    anim = _slice(tui, "const animating = (): boolean => {", "// The Waits countdown ticks")
+    anim = _slice(tui, "const animating = (): boolean => {", "    let animTimer: any = null")
     # Off-screen stand-down first, then every reason to animate.
     assert "if (lastRender === 0 || Date.now() - lastRender > POLL_MS * 4) return false" in anim
     assert "if (Array.isArray(view.open) && view.open.length) return true" in anim
@@ -117,7 +117,7 @@ def test_animation_frame_clock_is_gated_and_released():
     assert "d.frame = Number(d.frame ?? 0) + 1" in tick
     for banned in ("load(", "probe()", "readProjectState", "db.query"):
         assert banned not in tick, f"the frame clock must not read data: {banned}"
-    # Released with the plugin, like the poll and the Waits tick.
+    # Released with the plugin, like the poll.
     cleanup = tui[tui.index("return () => {"):]
     assert "if (animTimer !== null) clearInterval(animTimer)" in cleanup
     # A click and a landed load both wake the animation for a moment.
@@ -131,7 +131,7 @@ def test_visual_helpers_are_pure_and_bounded_under_node():
         print("node not found - behavioural visual helper case skipped")
         return
     tui = _tui_text()
-    source = _slice(tui, "function hexRgb", "function waitPct")
+    source = _slice(tui, "function hexRgb", "function lastTurn")
     driver = source + r"""
 function main() {
   const hex = /^#[0-9a-f]{6}$/i

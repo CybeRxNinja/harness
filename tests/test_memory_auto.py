@@ -41,6 +41,16 @@ def _recent(con, limit=5):
 
 # --- recall -----------------------------------------------------------------
 
+def test_staging_queue_is_capped(con):
+    """Un-promotable buckets are never consumed, so the queue must be bounded."""
+    from harness import memory as M
+    for i in range(M.PENDING_CAP + 5):
+        M.stage_lesson(con, "outcome", f"evidence {i}", "gist")
+    assert con.execute("SELECT COUNT(*) FROM pending").fetchone()[0] == M.PENDING_CAP
+    newest = con.execute("SELECT name, gist FROM pending ORDER BY id DESC LIMIT 1").fetchone()
+    assert newest[1] == "gist"
+
+
 def test_recall_matches_any_term_of_a_real_question(con):
     from harness import memory as M
     M.save_fact(con, "the mailbox gets a delivered flag so inbox() does not repeat", "turn")

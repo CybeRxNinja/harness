@@ -31,7 +31,7 @@ def test_default_plan_is_the_five_stages_in_order(tmp_path, monkeypatch):
     assert [s["order"] for s in doc["stages"]] == [1, 2, 3, 4, 5]
     plan = next(s for s in doc["stages"] if s["id"] == "plan")
     assert plan["enabled"] == "auto"
-    assert plan["council"] == "auto"
+    assert "council" not in plan
     assert plan["workers"] == ["plan-consultant", "plan-reviewer"]
     verify = next(s for s in doc["stages"] if s["id"] == "verify")
     assert verify["workers"] == ["test-engineer"]
@@ -41,8 +41,33 @@ def test_default_plan_is_the_five_stages_in_order(tmp_path, monkeypatch):
     assert [t["id"] for t in doc["plan_when"]] == [
         "multi_file", "ambiguous", "interface", "security", "hard_to_undo"]
     assert "1. triage — orchestrator (no spawn)" in doc["summary"]
-    assert "model: auto (tier router)" in doc["summary"]
+    assert "model: unresolved" in doc["summary"]
     assert "spawn budget: 8" in doc["summary"]
+
+
+def test_the_plan_names_dispatchable_agent_ids(tmp_path, monkeypatch):
+    """A stage role is a config label; the summary must print what is spawned.
+
+    `test-engineer` does not exist as an agent id (the installed file is
+    `harness-test-engineer.md`), so a plan that printed the bare role led a
+    literal dispatch to a failed spawn — and `--check` hid it by validating the
+    same bare role.
+    """
+    from harness.config import load_config
+    from harness.pipeline import effective
+
+    root = _project(tmp_path, monkeypatch)
+    cfg, info = load_config(root)
+    doc = effective(cfg, info, root)
+    plan = next(s for s in doc["stages"] if s["id"] == "plan")
+    verify = next(s for s in doc["stages"] if s["id"] == "verify")
+    build = next(s for s in doc["stages"] if s["id"] == "build")
+    assert plan["dispatch"] == ["harness-plan-consultant", "harness-plan-reviewer"]
+    assert verify["dispatch"] == ["harness-test-engineer"]
+    assert verify["optional_dispatch"] == ["harness-code-reviewer"]
+    assert build["dispatch"] == ["general"], "a builtin keeps its own id"
+    assert "harness-test-engineer" in doc["summary"]
+    assert "test-engineer" not in doc["summary"].replace("harness-test-engineer", "")
 
 
 def test_a_project_override_touches_only_what_it_names(tmp_path, monkeypatch):

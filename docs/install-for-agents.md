@@ -51,10 +51,10 @@ Run it from the project root (project state is cwd-relative; `--root` is a globa
 
 - `"ok": true`
 - `"plugin": "<...>/plugins/harness (server + tui)"` — the phrase `(server + tui)` present, the word `STALE` absent
-- `"agents": "<...>/opencode/agents (12 harness agents)"`
+- `"agents": "<...>/opencode/agents (14 harness agents)"`
 - `"user_model": "provider/model"` — not `missing: ...`
 - `"memory"`: object with `file`, `lines`, `facts` (a fresh project legitimately shows `"lines": 0, "facts": 0`; the key must exist). `"workers"`: object with `total`, `unfinished`, `stale`.
-- Functional, inside an opencode session after restart: `skills_list` returns seeded ids such as `using-agent-skills` and `ponytail` (an empty list means the plugin never activated); the footer chip reads `harness · <ctx>% · $<cost> · <tok> tok` (or `harness · click for stats` with no session) and clicking it opens the panel (Window, Tokens, Models, Todo, Workers, Waits, Skills, Agents, Memory).
+- Functional, inside an opencode session after restart: `skills_list` returns seeded ids such as `using-agent-skills` and `ponytail` (an empty list means the plugin never activated); `manage({area: "plugin", action: "status"})` or `manage({area: "agents", action: "status"})` agrees with `harness doctor` about installed/stale; the footer chip reads `harness · <ctx>% · $<cost> · <tok> tok` (or `harness · click for stats` with no session) and clicking it opens the panel (Window, Tokens, Models, Pipeline, Todo, Workers, Skills, Agents, Memory).
 - `harness plugin path` prints the two entrypoints this build ships; diff those against the installed files if doctor says `STALE`.
 
 ## 3. Failure branches
@@ -78,7 +78,7 @@ harness plugin uninstall           # plugin dir + generated harness-* agent file
 pip uninstall harness              # optional: removes the CLI
 ```
 
-`harness plugin uninstall` (`cli.py:478-505`) removes `<config>/opencode/plugins/harness/`, any legacy `<config>/opencode/plugins/harness.ts`, and the native `harness-*.md` agent files. It no longer rewrites `opencode.json`. Left behind, removable only with explicit consent: `~/.harness/` (global `skills/`, `harness.jsonc`); `<project>/.opencode/harness/` (`sessions.db` with facts, todos, workers, waits; plus `tmp/`, `MEMORY.md`, `STATUS.md`); and any older `opencode.json.bak-<timestamp>.json` backups from earlier merges.
+`harness plugin uninstall` (`cli.py:478-505`) removes `<config>/opencode/plugins/harness/`, any legacy `<config>/opencode/plugins/harness.ts`, and the native `harness-*.md` agent files. It no longer rewrites `opencode.json`. Left behind, removable only with explicit consent: `~/.harness/` (global `skills/`, `harness.jsonc`); `<project>/.opencode/harness/` (`sessions.db` with facts, todos, workers; plus `tmp/`, `MEMORY.md`, `STATUS.md`); and any older `opencode.json.bak-<timestamp>.json` backups from earlier merges.
 
 Full wipe = `harness plugin uninstall`, `pip uninstall harness`, then `rm -rf ~/.harness` and `rm -rf <project>/.opencode/harness`. Those deletes are irreversible: name them to the user and get a yes first. Never delete `<project>/.opencode/` wholesale — other opencode state lives there.
 

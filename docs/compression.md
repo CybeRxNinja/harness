@@ -20,10 +20,11 @@ Protects code blocks, URLs, JSON and paths behind placeholders, then strips a
 curated filler list, collapses whitespace/repeats, and restores blocks.
 
 ## Config (`compress` section)
-`enabled` (default true), `threshold` chars (default 4000),
-`intensity`: `minimal` (collapse only) / `standard` (default, truncate 120
-lines) / `aggressive` (truncate 60). Raw output is not spilled to disk; the
-model sees compressed text plus a stats trailer naming engines and filter.
+**Accepted, not enforced.** The old engines read `enabled` (default true),
+`threshold` chars (default 4000) and `intensity`; the plugin's condenser has a
+fixed 4000-char threshold and no off switch, so editing these keys changes
+nothing today. Raw output is not spilled to disk; the model sees compressed
+text plus a stats trailer naming the reason.
 
 ## Plugin hook
 The opencode plugin's `ctx.tool.hook("execute.after")` handler runs the same

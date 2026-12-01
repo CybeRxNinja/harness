@@ -4,10 +4,11 @@
    Stdlib-only, no dependencies.
 2. Install **stock opencode** (`npm create opencode@latest` or `npx opencode`).
 3. Set your model in `opencode.json` (e.g. `"model": "anthropic/claude-sonnet-4-5"`).
-   Every harness agent inherits this default: `harness models route` returns
-   that same model at each role's reasoning variant. To route workers to a
-   different model than the session, set it explicitly with
-   `harness config set models.model anthropic/claude-sonnet-4-5 --scope user`.
+   Every harness agent inherits this default; there is no per-role model or
+   reasoning variant. To change it, use opencode's model picker (the live
+   selection is what every subagent follows).
+   `harness config set models.model anthropic/claude-sonnet-4-5 --scope user`
+   is only a fallback for calls with no live session.
 4. `harness setup` — seeds global skills, verifies your model + opencode binary.
    Then install the plugin: `harness plugin install` (copies
    `harness/plugin/{harness.ts,tui.tsx}` to

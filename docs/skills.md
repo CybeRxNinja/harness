@@ -85,7 +85,16 @@ harness skills add scientific-skills --dry-run           # plan, write nothing
 harness skills update                       # fetch each pack's current head, apply drift
 harness skills update --dry-run             # what would change, write nothing
 harness skills update --refresh             # re-clone instead of fetching in place
+harness skills remove NAME [--global] [--dry-run]  # delete one installed skill
 ```
+
+`skills remove` deletes exactly one skill directory, and only when it sits
+inside a store this install already reads (project `.opencode/skills`, the
+host-discovered dir, or `~/.config/opencode/skills` with `--global`); a path
+outside those roots, or a store root itself, is refused. A missing name is
+reported as a failure, not as success. In a session the same operation is
+`manage({area: "skills", action: "remove", name})`, which previews until
+`confirm: true`.
 
 Imported packs land in `<project>/.opencode/skills` (host-discovered) or
 `~/.config/opencode/skills` with `--global`, each skill carrying

@@ -105,41 +105,21 @@ def test_bundled_json_has_no_model_pins_or_deprecated_tools():
         assert bash != "deny", name
 
 
-def test_subagents_get_the_routed_model_and_primaries_inherit(tmp_path, monkeypatch):
-    """Opt-in install-time pins (`models.pin_agents: true`): subagents carry
-    the model route() chose for their role. The default leaves agent files
-    with no `model:` line at all — model choice is per dispatch (see
-    test_agent_files_default_to_per_call_models in test_models.py).
+def test_agent_files_never_pin_a_model(tmp_path, monkeypatch):
+    """Every agent inherits the model the live session runs.
 
-    Primary agents must NOT be pinned — a primary's model is the session the
-    user selected, so a pin there would look like routing but never apply. The
-    description badge is what the orchestrator sees when picking a worker.
+    A `model:` line in a generated file would silently override the owner's
+    choice, so no agent file — primary or subagent — may carry one, and the
+    description carries no tier/free badge. Model choice lives in opencode.
     """
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HARNESS_HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "no-state"))
-    now = int(time.time())
-    meta = {"cost": {"input": 0, "output": 0}, "limit": 128000,
-            "reasoning": True, "tool_call": True,
-            "reasoning_options": [{"type": "effort", "values": ["low", "high"]}]}
-    (home / "models-available.json").write_text(json.dumps(
-        {"refreshed_at": now, "models": ["freeco/tiny-free"]}))
-    (home / "models-dev.json").write_text(json.dumps({
-        "refreshed_at": now,
-        "providers": {"freeco": {"models": {"tiny-free": meta}}},
-    }))
-    # opt-in: the default (pins off) renders no model/badge anywhere
-    (home / "harness.jsonc").write_text(json.dumps({"models": {"pin_agents": True}}))
-
     files = expected_agent_files()
-    explore = files[agents_dir() / "harness-explore.md"]
-    assert 'model: "freeco/tiny-free#low"' in explore
-    assert "[cheap \u00b7 free]" in explore, "the tier/free badge must be readable"
-    assert "\\u00b7" not in explore
-    head = (files[agents_dir() / "harness-orchestrator.md"]).split("---", 2)[1]
-    assert "model:" not in head
+    assert files
+    for path, content in files.items():
+        head = content.split("---", 2)[1]
+        assert "model:" not in head, path.name
+        assert "\u00b7 free" not in head, path.name
 
 
 def test_agent_files_carry_the_v2_identity_colour(tmp_path, monkeypatch):

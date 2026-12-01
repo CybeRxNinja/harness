@@ -2,7 +2,8 @@
 
 Everything project-local lives in <project>/.opencode/harness/ so one folder
 holds sessions, memory, kernel, workers, checkpoints, plans and skills.
-Global state stays in ~/.harness/ (token, router stats, global skills).
+Global state stays in ~/.harness/ (model + usage caches, secret grants, seed
+skills) — never a model router: models come from opencode alone.
 
 opencode's own config locations live here too: the plugins dir used to be
 recomputed (with its own XDG handling) in the CLI and again in `doctor`, and
@@ -53,10 +54,9 @@ def project_config_file(project_dir: str | Path) -> Path:
 def opencode_default_model() -> str:
     """The `model` opencode itself will run with: user config, then cwd.
 
-    This is the session's model — the one the orchestrator is already using.
-    Worker routing must default to it instead of inventing a different model
-    per role; only the reasoning variant varies. Empty means opencode has no
-    `model` key either, and only then does the legacy tier router apply.
+    This is the session's model — the one every harness agent inherits. Empty
+    means opencode has no `model` key either; there is no fallback model
+    router, so the caller must ask the owner to pick one.
     """
     for cand in (opencode_config_dir() / "opencode.json",
                  Path.cwd() / "opencode.json"):

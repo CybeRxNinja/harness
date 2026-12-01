@@ -63,6 +63,27 @@ def test_ingest_is_idempotent_and_keeps_only_numbers(tmp_path, monkeypatch):
     assert "PROMPT" not in (home / "usage.jsonl").read_text()
 
 
+def test_ingest_reads_only_the_tail_after_the_first_run(tmp_path, monkeypatch):
+    """A ledger watermark keeps ingest from rescanning the whole history."""
+    home = _home(tmp_path, monkeypatch)
+    now = int(time.time() * 1000)
+    db = _db(tmp_path, [_payload(at=now - 30 * 86400 * 1000)])
+    from harness import usage as U
+    assert U.ingest(db=db, ledger=home / "usage.jsonl")["added"] == 1
+
+    con = sqlite3.connect(db)
+    con.execute(
+        "INSERT INTO session_message VALUES (?,?,?,?,?,?,?)",
+        ("msg_new", "ses_test", "assistant", 1, now, now, json.dumps(_payload(at=now))),
+    )
+    con.commit()
+    con.close()
+
+    second = U.ingest(db=db, ledger=home / "usage.jsonl")
+    assert second["ok"] and second["added"] == 1
+    assert len(U.records(home / "usage.jsonl")) == 2
+
+
 def test_ingest_skips_malformed_and_missing_db_is_safe(tmp_path, monkeypatch):
     home = _home(tmp_path, monkeypatch)
     db = _db(tmp_path, ["{not json", _payload(output_tokens=9)])

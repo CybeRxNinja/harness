@@ -24,16 +24,18 @@ def cli(env, *argv):
     return main(list(argv))
 
 
-def test_models_list_marks_free_and_working(env, capsys):
-    """`models list` answers the two questions the owner asks before a dispatch:
-    which models are free, and which of them actually answered a probe."""
+def test_models_list_marks_free_and_hides_non_coding_models(env, capsys):
+    """`models list` answers what this install can name and what is free.
+
+    kilo/lyria is excluded by the curated patterns (a music model) and
+    acme/no-tools has tool_call false, so neither belongs in a list of models
+    an agent could actually use.
+    """
     home = env / "home"
     home.mkdir(exist_ok=True)
     now = int(time.time())
     meta = {"cost": {"input": 0, "output": 0}, "limit": 8000, "tool_call": True}
-    # kilo/lyria is excluded by the curated patterns (a music model), and
-    # acme/no-tools has tool_call false — neither can run a job, so the list
-    # must not offer them as dispatch candidates.
+    paid = {"cost": {"input": 3, "output": 9}, "limit": 8000, "tool_call": True}
     (home / "models-available.json").write_text(json.dumps({
         "refreshed_at": now,
         "models": ["freeco/tiny-free", "acme/paid-one",
@@ -42,30 +44,20 @@ def test_models_list_marks_free_and_working(env, capsys):
         "refreshed_at": now,
         "providers": {
             "freeco": {"models": {"tiny-free": meta}},
-            "acme": {"models": {"paid-one": meta,
+            "acme": {"models": {"paid-one": paid,
                                 "no-tools": {**meta, "tool_call": False}}},
             "kilo": {"models": {"google/lyria-3-clip-preview": meta}},
         },
     }))
-    (home / "models-health.json").write_text(json.dumps({
-        "freeco/tiny-free#low": {"ok": True, "reason": "", "cost": 0.0,
-                                 "checked_at": now},
-        "__prov__:acme": {"ok": False, "reason": "provider.auth: no key",
-                           "checked_at": now},
-    }))
 
     assert cli(env, "models", "list") == 0
     out = capsys.readouterr().out
-    assert "freeco/tiny-free" in out and "works" in out
-    assert "acme/paid-one" in out and "provider down" in out
+    assert "freeco/tiny-free" in out and "acme/paid-one" in out
     assert "lyria" not in out and "no-tools" not in out  # never dispatchable
 
-    # --working drops what is known broken; the free filter is independent
-    assert cli(env, "models", "list", "--working") == 0
+    assert cli(env, "models", "list", "--free") == 0
     out = capsys.readouterr().out
     assert "freeco/tiny-free" in out and "acme/paid-one" not in out
-    assert cli(env, "models", "list", "--free", "--working") == 0
-    assert "freeco/tiny-free" in capsys.readouterr().out
 
 
 def test_config_get_set_show(env, capsys):
@@ -438,3 +430,74 @@ def test_retired_headless_commands_exit_2(env, capsys):
         assert cli(env, retired) == 2
         err = capsys.readouterr().err
         assert "retired" in err or "unknown command" in err, err
+
+
+def test_agents_list_install_status_and_uninstall(env, capsys):
+    """Managed agent files are inspectable and removable without a model call."""
+    assert cli(env, "agents", "list", "--json") == 0
+    rows = json.loads(capsys.readouterr().out)
+    assert rows and all(r["installed"] is False for r in rows)
+
+    assert cli(env, "agents", "install") == 0
+    assert "installed" in capsys.readouterr().out
+    assert cli(env, "agents", "status") == 0
+    assert "harness agents" in capsys.readouterr().out
+
+    from harness.agents import agents_dir
+    assert list(agents_dir().glob("harness-*.md"))
+    assert cli(env, "agents", "uninstall") == 0
+    capsys.readouterr()
+    assert not list(agents_dir().glob("harness-*.md"))
+
+
+def test_skills_remove_deletes_only_a_known_skill(env, capsys):
+    skill = env / ".opencode" / "skills" / "scratch-one"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: scratch-one\ndescription: temporary\n---\nbody\n")
+
+    assert cli(env, "skills", "remove", "scratch-one", "--dry-run") == 0
+    assert skill.exists(), "dry-run must not delete"
+    assert cli(env, "skills", "remove", "scratch-one") == 0
+    capsys.readouterr()
+    assert not skill.exists()
+    assert cli(env, "skills", "remove", "scratch-one") == 1
+
+
+def test_skills_remove_global_reaches_the_harness_seed_store(env, capsys):
+    """--global removes a bundled seed too, not only opencode's own store.
+
+    Seeds install to `$HARNESS_HOME/skills`; filtering the allowed roots to
+    opencode's config dir alone made every seed unremovable.
+    """
+    seed = env / "home" / "skills" / "build" / "seed-one"
+    seed.mkdir(parents=True)
+    (seed / "SKILL.md").write_text(
+        "---\nname: seed-one\ndescription: temporary\n---\nbody\n")
+
+    assert cli(env, "skills", "remove", "seed-one", "--global") == 0
+    assert not seed.exists()
+
+
+def test_mcp_prune_removes_only_unresolvable_commands(env, capsys):
+    cfg = env / "opencode.json"
+    cfg.write_text(json.dumps({"mcp": {"servers": {
+        "dead": {"type": "local", "command": ["harness-definitely-missing-binary"]},
+        "alive": {"type": "local", "command": ["python3", "-m", "http.server"]},
+        "off": {"type": "local", "command": ["gone", "x"], "enabled": False},
+    }}}))
+    assert cli(env, "mcp", "prune", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "dead" in out and "alive" not in out and "off" not in out
+    assert "dead" in cfg.read_text()
+
+    assert cli(env, "mcp", "prune", "--no-reload") == 0
+    capsys.readouterr()
+    data = json.loads(cfg.read_text())
+    assert "dead" not in data["mcp"]["servers"]
+    assert "alive" in data["mcp"]["servers"] and "off" in data["mcp"]["servers"]
+
+
+def test_plugin_status_is_machine_readable(env, capsys):
+    assert cli(env, "plugin", "status", "--json") == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is False and "plugin install" in data["status"]
