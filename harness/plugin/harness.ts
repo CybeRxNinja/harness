@@ -40,6 +40,19 @@ type Rec = Record<string, any>
 
 const CONDENSE_OVER = 4000
 const MAX_SKILL_CHARS = 12000
+// A condensation must pay for its own marker. A live session showed
+// "condensed 0% (6357 → 6352)": 5 chars saved, ~90 chars of notice added, so
+// the "condensed" output was longer than the raw one. A body that already
+// reports its own truncation must never be cut a second time (the read tool's
+// "continue with offset" anchor is what lets the agent resume).
+const CONDENSE_MIN_SAVED = 400
+const CONDENSE_MIN_PCT = 15
+const CONDENSE_ALREADY = /\[harness: condensed|Output truncated|Continue reading with offset|\[FILE_TOO_LARGE\]|truncated at \d+ chars/
+// Search results, diffs and file bodies are evidence: a head/tail cut silently
+// drops the one match the agent was looking for. Keep them whole up to a hard
+// cap instead of applying the line budget.
+const CONDENSE_EVIDENCE = /^(?:grep|rg|cat|git)\b/
+const CONDENSE_EVIDENCE_CAP = 24000
 const NO_FACTS = "(nothing recalled — verify from the transcript instead)"
 const BRIEF_MARK = "Harness memory brief"
 const ERROR_LINE = /Traceback |Error:|Exception:|FAILED|failed|AssertionError|panic:|fatal:/
@@ -156,7 +169,34 @@ const DETECT_SCHEME_PASSWORD = /([a-z][a-z0-9+.-]*:\/\/[^:]+):([^@]+)@/
 // A real identifier, not just the keyword: GITHUB_TOKEN=ghp_... must yield the
 // env key so the broker can match a grant. Values may be quoted; the span is
 // the inner value only.
-const DETECT_ENV_IDENT = /\b([A-Za-z_][A-Za-z0-9_]*(?:key|token|secret|password|passwd|credential|private|auth|pat)[A-Za-z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`]{8,}))/gi
+const DETECT_ENV_IDENT = /\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`]{8,}))/g
+// A credential name carries the credential word as a whole token. The old
+// substring rule saw `pat` inside `compatibility_date` and `path`, and `auth`
+// inside `author`, so reading wrangler.toml returned
+// compatibility_date = "[[hb:…]]" — the model then cannot read (or safely
+// edit) a config it was asked to inspect.
+const CRED_TOKEN = /(?:^|[_-])(?:key|token|secret|password|passwd|credential|private|auth|pat)$/i
+const CRED_CAMEL = /(?:Key|Token|Secret|Password|Passwd|Credential|Pat)$/
+const CRED_BARE = /^(?:api_?key|auth|pat|pgpassword|password|passwd|secret|token)$/i
+const CRED_NOT = /(?:[_-](?:path|dir|file|url|uri|name|id|type|date|author))$/i
+
+function isCredentialName(name: string): boolean {
+  const n = String(name ?? "").trim()
+  if (!n || CRED_NOT.test(n)) return false
+  return CRED_BARE.test(n) || CRED_TOKEN.test(n) || CRED_CAMEL.test(n)
+}
+
+/** Values that are plainly not credentials: dates, versions, flags, paths. */
+function looksNonSecret(value: string): boolean {
+  const v = String(value ?? "").trim()
+  if (!v) return true
+  if (/^\d{4}-\d{2}-\d{2}(?:[T ].*)?$/.test(v)) return true
+  if (/^\d+(?:\.\d+){1,3}$/.test(v)) return true
+  if (/^(?:true|false|null|none|yes|no)$/i.test(v)) return true
+  if (/^(?:\.{0,2}\/|~\/|[A-Za-z]:[\\/])/.test(v)) return true
+  if (/^https?:\/\//i.test(v) && !v.includes("@")) return true
+  return false
+}
 
 const EXEMPT_VALUES = /\b(process\.env|os\.(?:environ|getenv)|env(?:iron)?\[|\$\{?[A-Za-z_]|<[^<>]{1,}>|your[_-]|xxx+|\*{3,}|\.{3,}|redacted|changeme|placeholder|example)\b|\[\[hb:[a-f0-9]{8}-\d+\]\]/i
 
@@ -197,6 +237,7 @@ function detectSecretSpans(text: string): Array<{start:number;end:number;envKey?
     while ((m = regex.exec(t)) !== null) {
       const full = m[0]
       const value = m[2] ?? ""
+      if (value && looksNonSecret(value)) continue
       if (value) {
         const valueStart = m.index + full.lastIndexOf(value)
         spans.push({ start: valueStart, end: valueStart + value.length })
@@ -210,8 +251,9 @@ function detectSecretSpans(text: string): Array<{start:number;end:number;envKey?
     let m: RegExpExecArray | null
     while ((m = regex.exec(t)) !== null) {
       const full = m[0]
+      if (!isCredentialName(String(m[1] ?? ""))) continue
       const value = m[2] ?? m[3] ?? m[4] ?? ""
-      if (!value) continue
+      if (!value || looksNonSecret(value)) continue
       const valueStart = m.index + full.lastIndexOf(value)
       spans.push({ start: valueStart, end: valueStart + value.length,
                    envKey: String(m[1] ?? "") })
@@ -1611,6 +1653,35 @@ function recallState(sessionID: string): RecallState | undefined {
   return state
 }
 
+/**
+ * Curated lessons (MEMORY.md) matching the query, newest last.
+ *
+ * MEMORY.md is the evidence-gated layer above raw facts; recall used to read
+ * only the facts table, so a project whose lessons file held the answer still
+ * answered "nothing recalled" (observed live).
+ */
+async function lessonFacts(projectDir: string, ws: string[], limit = 5): Promise<string[]> {
+  try {
+    const fs = await import("node:fs/promises")
+    let text = ""
+    try {
+      text = await fs.readFile(`${projectDir}/.opencode/harness/MEMORY.md`, "utf8")
+    } catch {
+      return []
+    }
+    const entries = text.split("\n")
+      .filter((line) => line.startsWith("- "))
+      .map((line) => line.slice(2).trim())
+      .filter(Boolean)
+    if (!entries.length) return []
+    const q = ws.map((w) => w.toLowerCase()).filter(Boolean)
+    const hits = q.length ? entries.filter((line) => q.some((w) => line.toLowerCase().includes(w))) : []
+    return (hits.length ? hits : entries).slice(-limit).map((line) => `lesson: ${line}`)
+  } catch {
+    return []
+  }
+}
+
 /** Keyword recall for the memory_recall tool. "" means nothing relevant. */
 async function recallFacts(query: string, projectDir: string,
                            sessionID = ""): Promise<string> {
@@ -1624,6 +1695,15 @@ async function recallFacts(query: string, projectDir: string,
   else {
     const whole = String(query ?? "").trim()
     lines = whole.length > 2 ? await facts(projectDir, [whole]) : []
+  }
+  // A query with no searchable term must not return the newest lessons as if
+  // they answered it (the same rule the facts path follows).
+  const lessons = (ws.length || /[A-Za-z0-9]{3}/.test(String(query ?? "")))
+    ? await lessonFacts(projectDir, ws)
+    : []
+  if (lessons.length) {
+    const seen = new Set(lines.map((line) => line.toLowerCase()))
+    for (const line of lessons) if (!seen.has(line.toLowerCase())) lines.push(line)
   }
   if (state) {
     const sig = recallSignature(query)
@@ -2453,6 +2533,11 @@ async function captureMemory(projectDir: string, sessionID: string, agent: unkno
 }
 
 function condenseText(raw: string, command = ""): string {
+  // Never cut a body that already reports its own truncation: the host's read
+  // tool already says "continue with offset", and a second cut destroys the
+  // anchor the agent needs to continue.
+  if (CONDENSE_ALREADY.test(raw)) return raw
+  const cmd = String(command ?? "").trim().toLowerCase()
   const lines = raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "").split("\n")
   const kept: string[] = []
   let run: string[] = []
@@ -2477,7 +2562,11 @@ function condenseText(raw: string, command = ""): string {
   // window is the old 24/48/20 shape. Elision keeps the head and tail and
   // hoists mid-window ERROR_LINEs — errors are sacred even inside the cut.
   const budget = condenseBudget(command)
-  if (out.length > budget.max) {
+  // Evidence output (matches, diffs, file bodies) is not prose: keep every line
+  // under the hard cap. Above it, fall back to the budget so one giant dump
+  // cannot flood the context.
+  const evidence = CONDENSE_EVIDENCE.test(cmd) && out.join("\n").length <= CONDENSE_EVIDENCE_CAP
+  if (!evidence && out.length > budget.max) {
     const head = out.slice(0, budget.head)
     const tail = budget.tail > 0 ? out.slice(-budget.tail) : []
     const mid = out.slice(budget.head, out.length - tail.length)
@@ -2485,8 +2574,11 @@ function condenseText(raw: string, command = ""): string {
     out = [...head, `... [${mid.length - sacred.length} lines elided] ...`, ...sacred, ...tail]
   }
   const text = out.join("\n")
-  if (text.length >= raw.length) return raw
-  const pct = Math.round(100 * (1 - text.length / raw.length))
+  const saved = raw.length - text.length
+  const pct = Math.round(100 * saved / Math.max(1, raw.length))
+  // Pay for the marker: a 5-char trim and a "0%" notice are pure noise, and
+  // the notice made the result longer than the raw body.
+  if (saved < CONDENSE_MIN_SAVED || pct < CONDENSE_MIN_PCT) return raw
   return `${text}\n  [harness: condensed ${pct}% (${raw.length} → ${text.length} chars). Head and tail kept; re-run a narrower command for the middle.]`
 }
 
@@ -2554,8 +2646,12 @@ function condenseToolResult(event: Rec): void {
   if (!result || typeof result !== "object") return
   const content = result.content
   if (!Array.isArray(content)) return
+  const tool = String(event.tool ?? "")
   for (const part of content) {
     if (!part || part.type !== "text" || typeof part.text !== "string") continue
+    // The read tool truncates with an exact "continue at offset", and a skill
+    // body is a procedure: condensing either destroys the anchor.
+    if (tool === "read" || tool === "read_files" || tool === "skill_view" || tool === "skill") continue
     if (part.text.length <= CONDENSE_OVER) continue
     if (ERROR_LINE.test(part.text)) continue
     part.text = condenseText(part.text, condenseCommand(event))
@@ -3568,5 +3664,5 @@ const HarnessPlugin = {
   },
 }
 
-export { detectSecretSpans, redactText, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp }
+export { detectSecretSpans, redactText, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp, condenseText, isCredentialName, looksNonSecret, recallFacts }
 export default HarnessPlugin

@@ -138,3 +138,37 @@ describe("Secret Broker v1", () => {
     assert.strictEqual(placeholders.length, 1, "no nesting on placeholder value");
   });
 });
+
+describe("Secret Broker: identifier-shaped detection", () => {
+  // The old substring rule saw `pat` in `compatibility_date`/`path` and `auth`
+  // in `author`, so a live session read wrangler.toml as
+  // compatibility_date = "[[hb:…]]" and could not see (or safely edit) it.
+  const plain = [
+    'compatibility_date = "2026-09-10"',
+    'path = "/home/me/project/src"',
+    'author = "Jane Doe"',
+    'pattern = "abcdefgh"',
+    'PRIVATE_KEY_PATH = "/home/me/key.pem"',
+    'version = "1.2.3"',
+    // `OAuth` ends in `Auth`; the protocol name is not a credential key.
+    'OAuth = "client-credentials"',
+  ];
+  for (const text of plain) {
+    it(`leaves ${text} alone`, () => {
+      const out = redactText(text, "sid-plain");
+      assert.equal(out.includes("[[hb:"), false, out);
+    });
+  }
+
+  it("still redacts whole-token credential names", () => {
+    for (const text of [
+      'GITHUB_TOKEN="ghp_abc123def456"',
+      "client_secret = abc123def456",
+      "PGPASSWORD=hunter2xyz",
+      "API_KEY=my-secret-key-1234",
+    ]) {
+      const out = redactText(text, "sid-real");
+      assert.ok(out.includes("[[hb:"), `${text} -> ${out}`);
+    }
+  });
+});

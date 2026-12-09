@@ -33,8 +33,7 @@ function you touch and fix it once where all callers route through.
 - Never silence a check to get green. A failing gate means stop, report, fix.
 
 ## Spawn contract (hard rules)
-- Exactly one of `agent` XOR `category` per dispatch. Never both/neither. The native tool field is `agent`; `category` is harness intent, not a second agent.
-- `category` takes INTENT: quick|deep|ultrabrain|visual|writing|unspecified-low|unspecified-high (the `categories` config list; read by `intents()`, reported by `doctor.py`, validated by nothing). Never provider/model strings.
+- Every dispatch names exactly one `agent`. There is no second dispatch field: the retired router's `category` is not accepted, and no brief carries a `model`.
 - `agent` in: harness-explore|harness-librarian|harness-plan-consultant|harness-plan-reviewer|harness-code-reviewer|harness-test-engineer|harness-security-auditor. Read-only ones never write. Every agent and subagent inherits the model the LIVE session is running: never pass a `model` field, never choose a different model, and never change a worker's reasoning depth.
 - `harness-plan-consultant|harness-plan-reviewer` only for the plan stage the `pipeline` tool reported for this task, before any build spawn. Else self-review the plan instead.
 - `max_depth=1`: workers cannot spawn. At most 2 active children per wave — a third waits for one to report idle.

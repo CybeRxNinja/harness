@@ -830,6 +830,9 @@ def test_plugin_condense_keeps_error_lines_and_budgets_by_command():
     text = Path(_plugin_files()[0]).read_text()
     assert "function stripFillers" in text and "function condenseBudget" in text
     assert "CONDENSE_BUDGETS" in text and "CONDENSE_DEFAULT" in text
+    assert "CONDENSE_MIN_SAVED" in text and "CONDENSE_MIN_PCT" in text, "small trims must not pay a marker"
+    assert "CONDENSE_ALREADY" in text, "an already-truncated body is never cut twice"
+    assert "CONDENSE_EVIDENCE" in text, "search/diff evidence keeps every line"
     assert "const sacred = mid.filter((ln) => ERROR_LINE.test(ln))" in text
     assert "if (!event || event.status === \"error\") return" in text
     assert "if (ERROR_LINE.test(part.text)) continue" in text

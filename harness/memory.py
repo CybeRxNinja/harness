@@ -151,13 +151,31 @@ def _dupe(con, norm: str) -> bool:
         return False
 
 
+def _clip(text: str, limit: int) -> str:
+    """Cut to `limit` on a word boundary, marking the cut.
+
+    A hard slice leaves a fragment the next session cannot read. A live
+    204-byte MEMORY.md ended in ``... GitHub runners (Azure)`` because a 200-
+    char slice of the gist was written verbatim; the paragraph was lost and
+    the line looked like a corrupted file.
+    """
+    t = str(text or "")
+    if len(t) <= limit:
+        return t
+    cut = t[:limit]
+    sp = cut.rfind(" ")
+    if sp >= max(1, int(limit * 0.6)):
+        cut = cut[:sp]
+    return cut.rstrip(" ,;:-—") + "\u2026"
+
+
 def save_fact(con, text: str, source: str = "chat", max_facts: int = 2000) -> int:
     """Store one durable fact. Returns its id, or 0 when it was a duplicate.
 
     Dedupe is on the normalized text; secrets are refused outright (a memory
     that leaks a key is worse than a forgetful one).
     """
-    norm = normalize(text)[:MAX_FACT_LEN]
+    norm = _clip(normalize(text), MAX_FACT_LEN)
     # both forms: normalization must never be able to hide a credential
     if len(norm) < 8 or is_secretish(norm) or is_secretish(text) or _dupe(con, norm):
         return 0
@@ -238,11 +256,11 @@ def headline(text: str, error: str = "", limit: int = 160) -> str:
             first = line
         if NARRATION_RE.match(line) or line.endswith(FRAGMENT_TAIL):
             continue
-        return line[:limit]
+        return _clip(line, limit)
     if first:
-        return first[:limit]
+        return _clip(first, limit)
     if error:
-        return f"error: {normalize(error)[:limit]}"
+        return f"error: {_clip(normalize(error), limit)}"
     return ""
 
 
@@ -277,7 +295,7 @@ def progress(con, session: str, text: str, status: str = "note") -> int:
     if not line:
         return 0
     tag = {"done": "done", "blocked": "blocked"}.get(status, "progress")
-    return save_fact(con, f"{tag} [{session[:24]}]: {line}"[:MAX_FACT_LEN], tag)
+    return save_fact(con, _clip(f"{tag} [{session[:24]}]: {line}", MAX_FACT_LEN), tag)
 
 
 def _fact_hits(con, ws: list[str], cap: int) -> list[tuple]:
@@ -367,8 +385,10 @@ def recall(con, query: str, limit: int = 3) -> list[dict]:
 
 def stage_lesson(con, name: str, diff: str, gist: str) -> int:
     """Stage one evidence excerpt for a lesson (one row = one excerpt)."""
+    # The gist is the durable line that gets promoted; clipping it mid-word is
+    # what wrote the unreadable MEMORY.md these sessions tripped over.
     cur = con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES(?,?,?,?,?)",
-                      ("lesson", name[:80], diff[:MAX_EVIDENCE_LEN], gist[:200], int(time.time())))
+                      ("lesson", name[:80], diff[:MAX_EVIDENCE_LEN], _clip(gist, 200), int(time.time())))
     try:
         con.execute("DELETE FROM pending WHERE kind='lesson' AND id NOT IN "
                     "(SELECT id FROM pending WHERE kind='lesson' ORDER BY id DESC LIMIT ?)",
@@ -449,7 +469,7 @@ def add_lesson(memory_path: str | Path, name: str, text: str, cap_lines: int = 2
     body = normalize(text)
     if not body or is_secretish(body):
         return False
-    entry = f"- [{name[:60]}] {body[:500]}"
+    entry = f"- [{name[:60]}] {_clip(body, 500)}"
     header, entries = _read_entries(p)
     if entry in entries:
         return False

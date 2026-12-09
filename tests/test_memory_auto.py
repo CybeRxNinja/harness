@@ -306,6 +306,30 @@ def test_headline_is_one_usable_line():
     assert M.headline("", "") == ""
 
 
+def test_headline_clips_on_a_word_boundary():
+    """A durable line is never cut mid-word.
+
+    A live 204-byte MEMORY.md ended in ``... GitHub runners (Azure)`` because a
+    200-char hard slice of the gist was written verbatim.
+    """
+    from harness import memory as M
+    text = "Decision: " + " ".join(["marker"] * 60)
+    out = M.headline(text, limit=60)
+    assert out.endswith("\u2026")
+    assert len(out) <= 61
+    assert not out[:-1].endswith(" "), "no dangling space before the marker"
+    assert "marke\u2026" not in out, "cut landed inside a word"
+
+
+def test_staged_gist_is_clipped_on_a_word_boundary(con):
+    from harness import memory as M
+    pid = M.stage_lesson(con, "clip", "e1", " ".join(["evidence"] * 40))
+    gist = con.execute("SELECT gist FROM pending WHERE id=?", (pid,)).fetchone()[0]
+    assert gist.endswith("\u2026")
+    assert not gist[:-1].endswith(" ")
+    assert "evidenc\u2026" not in gist, "cut landed inside a word"
+
+
 def test_capture_turn_remembers_facts_and_progress(con, root, cfg):
     from harness import memory as M
     text = "Decision: keep the generated permission map.\nTests passed: 116 passed."
