@@ -104,6 +104,17 @@ def _mcp_reload(args, root: Path, MC) -> None:
               "to load the MCP change", file=sys.stderr)
 
 
+def cmd_replay(args) -> int:
+    """Analyze exported session logs; the report is advisory, not a gate."""
+    from .replay import analyze_paths, render
+    reports = analyze_paths(getattr(args, "paths", []) or ["live-sessions"])
+    if getattr(args, "json", False):
+        print(json.dumps(reports, indent=2))
+    else:
+        print(render(reports))
+    return 0 if reports else 2
+
+
 def cmd_mcp(args) -> int:
     """List/add/remove MCP servers; opencode owns the config and the process."""
     from . import mcp as MC
@@ -1189,6 +1200,11 @@ def build_parser() -> argparse.ArgumentParser:
     us.add_argument("--quiet", action="store_true")
     us.add_argument("--json", action="store_true")
     us.set_defaults(fn=cmd_usage)
+    rp = sub.add_parser("replay", help="analyze exported session logs for wasted calls")
+    rp.add_argument("paths", nargs="*", default=[],
+                    help="session .md files or directories (default: live-sessions)")
+    rp.add_argument("--json", action="store_true")
+    rp.set_defaults(fn=cmd_replay)
     it = sub.add_parser("init", help="opt THIS project into the plugin + seed skills")
     it.set_defaults(fn=cmd_init)
     su = sub.add_parser("setup", help="install seed skills, check the model backend")
@@ -1229,7 +1245,8 @@ def main(argv=None) -> int:
         return 2
     if argv and not argv[0].startswith("-") and argv[0] not in (
             "doctor", "config", "pipeline", "skills", "memory", "setup", "init",
-            "tui", "plugin", "agents", "risk", "models", "usage", "secret", "mcp"):
+            "tui", "plugin", "agents", "risk", "models", "usage", "secret", "mcp",
+            "replay"):
         print(f"harness: unknown command {argv[0]!r} (retired headless commands: "
               f"chat, plan, checkpoint — live sessions run in opencode)",
               file=sys.stderr)

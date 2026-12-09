@@ -1,6 +1,6 @@
 ---
 name: reverse-router
-description: Triage RE/sec tasks to the right playbook. Disabled by default; lawful-use only.
+description: Triage RE/sec tasks to the right playbook. Disabled by default; lawful-use only. Not for repack or build — plan it.
 ---
 # Reverse Router (subset of zhaoxuya520/reverse-skill, MIT skills only; CTF GPL part excluded)
 ## When to Use

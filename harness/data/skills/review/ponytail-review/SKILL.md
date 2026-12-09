@@ -1,6 +1,6 @@
 ---
 name: ponytail-review
-description: Review a diff for over-engineering: what to delete, what replaces it. "Is this over-engineered?", "what can we delete".
+description: Over-engineering review of a diff: what to delete, what replaces it. Not for fixes — build it.
 license: MIT
 source: https://github.com/DietrichGebert/ponytail
 adapted-from: DietrichGebert/ponytail (skills/ponytail-review/SKILL.md)

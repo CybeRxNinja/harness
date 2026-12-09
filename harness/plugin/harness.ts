@@ -53,6 +53,9 @@ const CONDENSE_ALREADY = /\[harness: condensed|Output truncated|Continue reading
 // cap instead of applying the line budget.
 const CONDENSE_EVIDENCE = /^(?:grep|rg|cat|git)\b/
 const CONDENSE_EVIDENCE_CAP = 24000
+// A JSON body or a unified diff is structured evidence: a head/tail cut hides
+// which key or file changed. Above the evidence cap, summarize per key/file
+// instead of eliding lines; the marker names the re-run that shows the body.
 const NO_FACTS = "(nothing recalled — verify from the transcript instead)"
 const BRIEF_MARK = "Harness memory brief"
 const ERROR_LINE = /Traceback |Error:|Exception:|FAILED|failed|AssertionError|panic:|fatal:/
@@ -917,6 +920,44 @@ function kickAutosync(directory: string, sessionID: string): void {
  * plugin-visible point that both sees the user's text and can still add a
  * system line before generation.
  */
+/** One line at session start when the loaded plugin is not this build. */
+const STALE_GATE_MARK = "[harness] installed plugin is stale"
+/** sessionIDs already told; a session must not get the line twice. */
+const installGateSeen = new Set<string>()
+let installGateCheck: Promise<string> | null = null
+
+/** Format a `plugin status --json` payload as the one gate line. */
+function staleInstallLine(status: Rec): string {
+  if (!status || status.ok) return ""
+  const msg = String(status.status ?? "").trim()
+  if (!msg || !/STALE|legacy|missing \(run:/i.test(msg)) return ""
+  const why = msg.replace(/\s*[;—]\s*re-run:\s+harness plugin install\s*$/i, "").replace(/\.$/, "")
+  return `${STALE_GATE_MARK}: ${why}. Re-run \`harness plugin install\`, then restart opencode.`
+}
+
+/**
+ * Check once per process: the plugin opencode loaded is the installed copy,
+ * so its bytes cannot change mid-process; a stale install only clears on a
+ * restart anyway. Never throws, never runs per turn.
+ */
+function installGateLine(directory: string): Promise<string> {
+  if (!installGateCheck) {
+    installGateCheck = (async () => {
+      try {
+        // `plugin status` exits non-zero when stale, so judge the stdout, not res.ok.
+        const res = await run(["python3", "-m", "harness", "--root", directory,
+                               "plugin", "status", "--json"], undefined, 5000)
+        const text = res.text.trim()
+        if (!text) return ""
+        return staleInstallLine(JSON.parse(text))
+      } catch {
+        return ""
+      }
+    })()
+  }
+  return installGateCheck
+}
+
 const NUDGE_MARK = "Harness skills"
 const NUDGE_LIMIT = 2
 const NUDGE_MIN_LEN = 12
@@ -2532,6 +2573,90 @@ async function captureMemory(projectDir: string, sessionID: string, agent: unkno
   }
 }
 
+/** Per-file unified-diff summary: one line per changed file, no line bodies. */
+function diffSummary(text: string): string {
+  const files: Array<{ name: string; add: number; del: number; hunks: number }> = []
+  for (const line of text.split("\n")) {
+    const head = /^diff --git a\/(.+?) b\/(.+)$/.exec(line)
+    if (head) {
+      files.push({ name: head[2], add: 0, del: 0, hunks: 0 })
+      continue
+    }
+    const cur = files[files.length - 1]
+    if (!cur) continue
+    if (line.startsWith("@@")) cur.hunks++
+    else if (line.startsWith("+") && !line.startsWith("+++")) cur.add++
+    else if (line.startsWith("-") && !line.startsWith("---")) cur.del++
+  }
+  if (!files.length) return ""
+  const add = files.reduce((n, f) => n + f.add, 0)
+  const del = files.reduce((n, f) => n + f.del, 0)
+  const shown = files.slice(0, 40).map((f) => `  ${f.name} +${f.add} -${f.del} (${f.hunks} hunk${f.hunks === 1 ? "" : "s"})`)
+  if (files.length > shown.length) shown.push(`  ... ${files.length - shown.length} more files`)
+  return `${files.length} file${files.length === 1 ? "" : "s"} changed, +${add} -${del}:\n${shown.join("\n")}`
+}
+
+/** Per-key JSON shape summary: types, sizes and array counts, not values. */
+function jsonSummary(text: string): string {
+  let root: unknown
+  try {
+    root = JSON.parse(text)
+  } catch {
+    return ""
+  }
+  const MAX_LINES = 40
+  const MAX_KEYS = 12
+  const describe = (v: any): string => {
+    if (Array.isArray(v)) return `${v.length} item${v.length === 1 ? "" : "s"}`
+    if (v && typeof v === "object") return `${Object.keys(v).length} keys`
+    if (typeof v === "string") return `string(${v.length})`
+    if (v === null) return "null"
+    return `${typeof v} ${String(v).slice(0, 40)}`
+  }
+  const lines: string[] = []
+  const walk = (v: any, prefix: string, depth: number): void => {
+    if (lines.length >= MAX_LINES) return
+    if (Array.isArray(v)) {
+      lines.push(`${prefix || "root"}[] ${describe(v)}`)
+      if (v.length && depth < 2) walk(v[0], `${prefix}[0].`, depth + 1)
+      return
+    }
+    if (v && typeof v === "object") {
+      if (!prefix) lines.push(`object: ${describe(v)}`)
+      const keys = Object.keys(v)
+      for (const k of keys.slice(0, MAX_KEYS)) {
+        if (lines.length >= MAX_LINES) break
+        const child = v[k]
+        if (child && typeof child === "object") walk(child, `${prefix}${k}.`, depth + 1)
+        else lines.push(`${prefix}${k}: ${describe(child)}`)
+      }
+      if (keys.length > MAX_KEYS) lines.push(`${prefix}... ${keys.length - MAX_KEYS} more keys`)
+      return
+    }
+    lines.push(`${prefix || "root"}: ${describe(v)}`)
+  }
+  walk(root, "", 0)
+  return lines.join("\n")
+}
+
+/** Structured replacement for head/tail when the body is JSON or a diff. */
+function structuredSummary(raw: string): string {
+  const t = raw.trim()
+  if (t.startsWith("{") || t.startsWith("[")) {
+    const body = jsonSummary(t)
+    return body
+      ? `${body}\n  [harness: json summary of ${t.length} chars — filter with jq (keys/values) for the full body.]`
+      : ""
+  }
+  if (/^diff --git /m.test(t)) {
+    const body = diffSummary(t)
+    return body
+      ? `${body}\n  [harness: diff summary of ${t.length} chars — re-run git diff -- <path> for the body.]`
+      : ""
+  }
+  return ""
+}
+
 function condenseText(raw: string, command = ""): string {
   // Never cut a body that already reports its own truncation: the host's read
   // tool already says "continue with offset", and a second cut destroys the
@@ -2566,6 +2691,10 @@ function condenseText(raw: string, command = ""): string {
   // under the hard cap. Above it, fall back to the budget so one giant dump
   // cannot flood the context.
   const evidence = CONDENSE_EVIDENCE.test(cmd) && out.join("\n").length <= CONDENSE_EVIDENCE_CAP
+  if (!evidence && raw.length > CONDENSE_OVER) {
+    const structured = structuredSummary(raw)
+    if (structured && raw.length - structured.length >= CONDENSE_MIN_SAVED) return structured
+  }
   if (!evidence && out.length > budget.max) {
     const head = out.slice(0, budget.head)
     const tail = budget.tail > 0 ? out.slice(-budget.tail) : []
@@ -3579,6 +3708,19 @@ const HarnessPlugin = {
       if (typeof ctx?.session?.hook !== "function") throw new Error("ctx.session.hook unavailable")
       await ctx.session.hook("context", async (event: Rec) => {
         try {
+          const sid = String(event?.sessionID ?? "")
+          if (sid && Array.isArray(event?.system) && !installGateSeen.has(sid)) {
+            installGateSeen.add(sid)
+            if (installGateSeen.size > 200) installGateSeen.delete(String(installGateSeen.values().next().value))
+            const line = await installGateLine(directory)
+            if (line && !event.system.some((s: Rec) => String(s?.text ?? s).includes(STALE_GATE_MARK))) {
+              event.system.push({ type: "text", text: line })
+            }
+          }
+        } catch {
+          /* never break generation */
+        }
+        try {
           kickAutosync(directory, String(event?.sessionID ?? ""))
         } catch {
           /* never break generation */
@@ -3664,5 +3806,5 @@ const HarnessPlugin = {
   },
 }
 
-export { detectSecretSpans, redactText, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp, condenseText, isCredentialName, looksNonSecret, recallFacts }
+export { detectSecretSpans, redactText, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp, condenseText, isCredentialName, looksNonSecret, recallFacts, staleInstallLine }
 export default HarnessPlugin

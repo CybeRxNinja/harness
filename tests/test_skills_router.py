@@ -128,3 +128,16 @@ def test_skills_list_query_is_optional_and_marks_the_likely_ones():
     assert "\\n(${items.length} skills — call skill_view with an id to load one)" in handler
     # both entrypoints resolve through the project-aware roots (fixture parity)
     assert "skillRoots(projectDir)" in srv
+
+
+def test_read_only_skill_descriptions_name_what_they_are_not_for():
+    """A repack/build request must be routed to a build plan, not a read-only
+    skill whose description only implies "analysis"."""
+    base = REPO_ROOT / "harness" / "data" / "skills"
+    for rel in ("security/apk-reverse/SKILL.md",
+                "security/reverse-router/SKILL.md",
+                "review/ponytail-review/SKILL.md",
+                "review/ponytail-audit/SKILL.md",
+                "review/code-review-and-quality/SKILL.md"):
+        text = (base / rel).read_text()
+        assert "Not for" in text, f"{rel} must send write/repack work to a build task"

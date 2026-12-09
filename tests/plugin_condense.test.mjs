@@ -39,6 +39,35 @@ describe("tool-output condenser", () => {
     assert.ok(out.includes("row 299 "), "tail kept");
   });
 
+  it("summarizes a large JSON body per key, not head/tail", () => {
+    const obj = {};
+    for (let i = 0; i < 300; i++) obj[`key_${i}`] = `value-${i}-${"x".repeat(60)}`;
+    const body = JSON.stringify(obj, null, 2);
+    assert.ok(body.length > 20000);
+    const out = condenseText(body, "curl https://example.test/api");
+    assert.ok(out.includes("[harness: json summary"), out.slice(-200));
+    assert.ok(out.includes("key_0: string("), out.slice(0, 400));
+    assert.ok(!out.includes("value-299"), "values are summarized, not kept");
+    assert.ok(out.length < body.length / 2);
+  });
+
+  it("summarizes a large diff per file, not head/tail", () => {
+    const files = [];
+    for (let i = 0; i < 700; i++) {
+      files.push(`diff --git a/src/f${i}.ts b/src/f${i}.ts`, "index 111..222 100644",
+        `--- a/src/f${i}.ts`, `+++ b/src/f${i}.ts`, "@@ -1,2 +1,2 @@",
+        `-const a${i} = 1`, `+const a${i} = 2`);
+    }
+    const body = files.join("\n");
+    assert.ok(body.length > 24000);
+    const out = condenseText(body, "git diff");
+    assert.ok(out.includes("[harness: diff summary"), out.slice(-200));
+    assert.ok(out.includes("src/f0.ts +1 -1"), out.slice(0, 400));
+    assert.ok(out.includes("700 files changed, +700 -700"));
+    assert.ok(!out.includes("const a0 = 1"), "line bodies are not kept");
+    assert.ok(out.length < body.length / 5);
+  });
+
   it("never condenses a read result the host already truncated", () => {
     const body = Array.from({ length: 300 }, (_, i) => row(i)).join("\n");
     const event = { status: "completed", tool: "read", result: { content: [{ type: "text", text: body }] } };

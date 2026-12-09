@@ -1,6 +1,6 @@
 ---
 name: ponytail-audit
-description: Audit a whole repo for over-engineering: ranked cuts, stdlib/native swaps. "Audit this codebase". One-shot, no fixes.
+description: Audit a repo for over-engineering: ranked cuts, stdlib/native swaps. Not for fixes — build it.
 license: MIT
 source: https://github.com/DietrichGebert/ponytail
 adapted-from: DietrichGebert/ponytail (skills/ponytail-audit/SKILL.md)

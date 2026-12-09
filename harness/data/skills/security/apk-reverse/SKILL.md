@@ -1,6 +1,6 @@
 ---
 name: apk-reverse
-description: Static APK analysis (manifest, certs, code, secrets). Lawful-use only; no repack, piracy, or malware work.
+description: Static APK analysis (manifest, certs, code, secrets). Lawful-use only; no piracy/malware. Not for repack — plan it.
 ---
 # APK Reverse (static-analysis subset of https://github.com/newliver666/apk-reverse)
 ## When to Use

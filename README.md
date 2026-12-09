@@ -159,6 +159,7 @@ harness skills list|view|add|remove|pending|approve|reject
 harness memory search|save|refine|show|prune
 harness mcp list|add|remove|prune   # project/opencode.json (+ --global)
 harness models list|sync|status
+harness replay [session.md …]    # calls/turn, repeats, 0% condensations, redactions
 harness config get|set|show [--scope user|project]
 ```
 
