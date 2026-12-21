@@ -37,15 +37,20 @@ DESTRUCTIVE_RULES: tuple[tuple[str, str], ...] = (
     (r"\bdd\b.*\bof=", "writes raw bytes to a device/file"),
     (r">\s*/dev/(sd|nvme|disk)", "writes raw bytes to a block device"),
     (r"\bmv\b.*\s/(\s|$)", "moves data to the filesystem root"),
+    (r"\bfind\b[^;&|]*\s-delete\b", "deletes every file the find expression matches"),
     # --- history / remote rewrite -----------------------------------------
     # the specific force rule must precede the generic push rule (first match wins)
-    (r"\bgit\s+push\b[^&|]*\s(--force|-f)\b", "force-pushes: the remote's commits are overwritten"),
-    (r"\bgit\s+push\b", "publishes commits to a remote; other people may already have them"),
-    (r"\bgit\s+reset\s+--hard\b", "discards uncommitted work with no recovery"),
-    (r"\bgit\s+clean\b", "deletes untracked files"),
-    (r"\bgit\s+(checkout|restore)\s+--\b", "overwrites working-tree changes"),
-    (r"\bgit\s+branch\s+-D\b", "force-deletes a branch"),
-    (r"\bgit\s+filter-branch\b", "rewrites repository history"),
+    # `-C <dir>` / `-c k=v` may sit between `git` and `push`; plain
+    # `git\s+push\b` missed `git -C . push --force`.
+    (r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*push\b[^&|]*\s(--force|-f)\b",
+     "force-pushes: the remote's commits are overwritten"),
+    (r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*push\b",
+     "publishes commits to a remote; other people may already have them"),
+    (r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*reset\s+--hard\b", "discards uncommitted work with no recovery"),
+    (r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*clean\b", "deletes untracked files"),
+    (r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*(checkout|restore)\s+--\b", "overwrites working-tree changes"),
+    (r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*branch\s+-D\b", "force-deletes a branch"),
+    (r"\bgit\s+(?:(?:-C|-c)\s+\S+\s+)*filter-branch\b", "rewrites repository history"),
     # --- privilege / host --------------------------------------------------
     (r"\bsudo\b", "runs as root, where a typo is unbounded"),
     (r"^\s*su\b", "switches to another user's full privileges"),
@@ -112,10 +117,12 @@ SCRATCH_RULES: tuple[tuple[str, str], ...] = (
 )
 
 # Action keywords that never need approval: they observe, they do not change.
+# `find` is not here: `find . -delete` mutates, and an ordinary find is still
+# classified safe by is_safe_bash()'s observation-prefix overlay.
 SAFE_KINDS = ("read", "glob", "grep", "list", "ls", "status", "doctor", "search",
               "fetch", "webfetch", "websearch", "recall", "memory_recall",
               "skill_view", "skills_list", "inspect", "diff", "log", "show",
-              "cat", "head", "tail", "wc", "find", "query", "config_get",
+              "cat", "head", "tail", "wc", "query", "config_get",
               "risk_check", "subagents", "inbox", "result")
 
 WRITE_KINDS = ("write", "edit", "patch", "create", "append", "config_set")
@@ -165,6 +172,17 @@ def normalize_bash(cmd: str) -> str:
     return re.sub(r"\s+", " ", (cmd or "").strip())
 
 
+# Any shell control operator, substitution or redirection (`; & |` backtick
+# `$(`, redirects, newlines) means the string is not ONE tool call: it is a
+# shell command or a compound of several. The first word being a safe tool
+# name must not grant that shortcut to the rest of the string.
+_SHELL_COMPOUND_RE = re.compile(r"[;&|`<>(){}\n\r]|\$\(")
+
+
+def _is_compound(text: str) -> bool:
+    return bool(text) and bool(_SHELL_COMPOUND_RE.search(text))
+
+
 def assess(action: str, kind: str = "auto", path: str = "", root: str | Path = "") -> dict:
     """Classify one action. Returns a verdict the caller can act on verbatim.
 
@@ -176,8 +194,14 @@ def assess(action: str, kind: str = "auto", path: str = "", root: str | Path = "
     """
     text = (action or "").strip()
     k = (kind or "auto").strip().lower()
+    compound = _is_compound(text)
     if k == "auto":
         k = _infer_kind(text)
+    # A tool-shaped first word is only a shortcut for a single action; a
+    # compound shell string is classified as shell so the destructive/scratch
+    # rules below run first (`read a.py && rm -rf ~` is not a read).
+    if k != "shell" and compound:
+        k = "shell"
     # A sensitive path is checked before anything else: reading a credential is
     # not destructive, but it is never plain "safe" either.
     sensitive = _matches(path.replace("\\", "/"), SENSITIVE_PATH_RULES) if path else None
@@ -191,7 +215,7 @@ def assess(action: str, kind: str = "auto", path: str = "", root: str | Path = "
                 "ask": False, "reason": "read-only: it observes state and changes nothing",
                 "rule": None}
 
-    if path:
+    if path and not (k == "shell" and compound):
         if sensitive:
             rule = "sensitive-path:" + sensitive[0]
             if k in WRITE_KINDS:
@@ -307,10 +331,17 @@ _SAFE_BASH_LIST = (
     "ls", "pwd", "cat", "head", "tail", "wc", "grep", "rg", "find", "fd",
     "git status", "git diff", "git log", "git show", "git branch", "git fetch",
     "git blame", "git remote", "git rev-parse", "git stash list",
-    "python", "python3", "pytest", "ruff", "mypy", "npm test", "npm run",
-    "pnpm", "bun", "node", "go test", "cargo test", "make",
+    # Narrow test/lint commands only: bare `python`, `python3`, `node`, `bun`,
+    # `pnpm`, `env`, `bash` etc. are interpreters/wrappers that run arbitrary
+    # code (`python -c ...`, `node -e ...`, `bash -c ...`), so they stay
+    # behind the ask catch-all.
+    "pytest", "python -m pytest", "python3 -m pytest",
+    "python -m unittest", "python3 -m unittest",
+    "ruff", "flake8", "mypy", "pyright", "tsc", "eslint",
+    "npm test", "pnpm test", "cargo test", "go test", "make test",
     "harness doctor", "harness plan", "harness memory search", "harness skills list",
-    "opencode --version", "which", "echo", "du", "df", "stat", "env", "date",
+    "opencode --version", "which", "echo", "du", "df", "stat", "date",
+    "tree", "file", "whoami",
 )
 
 _DESTRUCTIVE_BASH = (
@@ -334,6 +365,15 @@ _DESTRUCTIVE_BASH = (
     "brew install", "snap install", "pacman -S",
 )
 
+# Wrappers/flag forms that defeat a plain prefix rule (`git -C . push --force`
+# does not start with "git push"; `find . -delete` starts with the allowed
+# `find`). Emitted last so last-match-wins turns them to ask.
+_DESTRUCTIVE_BASH_PATTERNS = (
+    "git -C * push*", "git -c * push*", "find * -delete",
+    "bash -c*", "sh -c*", "python -c*", "python3 -c*",
+    "node -e*", "bun -e*", "env *", "xargs *",
+)
+
 # Scratch outside the project (SCRATCH_RULES): emitted as prefix globs, since
 # opencode matches the parsed command — redirects cannot be expressed as a
 # prefix, so `> /tmp/...` is covered by assess() (risk_check) alone.
@@ -344,21 +384,28 @@ SCRATCH_BASH_PATTERNS = (
 
 
 def bash_permission_map(allow_safe: bool = True) -> dict:
-    """opencode `permission.bash` object: permissive by default, ask on damage.
+    """opencode `permission.bash` object: strict default, explicit safe allowlist.
 
-    With `allow_safe` the only prompting rules are the destructive ones — this
-    is the posture the owner chose: approval means "destructive or
-    irreversible", not "you typed a shell command".
+    `"*": "ask"` comes first and destructive ask rules come last (opencode
+    matches patterns with the LAST match winning). Only the named read-only /
+    test commands in `_SAFE_BASH_LIST` are allowed without a prompt; an
+    unknown command, an interpreter/wrapper (`python -c`, `node -e`,
+    `bash -c`, `env ...`), or a destructive/wrapped form (`git -C ... push`,
+    `find ... -delete`) asks the owner.
+
+    `allow_safe=False` drops even the safe allowlist (ask for everything).
+    There is no permissive default and no broad `"*": "allow"` mode.
     """
-    rules: dict[str, str] = {"*": "allow"}
-    if not allow_safe:
-        rules["*"] = "ask"
+    rules: dict[str, str] = {"*": "ask"}
+    if allow_safe:
         for cmd in _SAFE_BASH_LIST:
             rules[cmd] = "allow"
             rules[f"{cmd} *"] = "allow"
     for cmd in _DESTRUCTIVE_BASH:
         rules[cmd] = "ask"
         rules[f"{cmd} *"] = "ask"
+    for pat in _DESTRUCTIVE_BASH_PATTERNS:
+        rules[pat] = "ask"
     for pat in SCRATCH_BASH_PATTERNS:
         rules[pat] = "ask"
     return rules

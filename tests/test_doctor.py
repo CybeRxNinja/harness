@@ -183,6 +183,40 @@ def test_doctor_catches_a_default_model_the_gateways_do_not_serve(tmp_path, monk
     assert "not in the synced model list" in out["checks"]["user_model_note"]
 
 
+def test_doctor_reports_configured_models_model_over_last_session(tmp_path,
+                                                                    monkeypatch):
+    """`models.model` is a session fallback, so doctor must not report a stale
+    DB/recent model instead of the configured default."""
+    import sqlite3
+    home = tmp_path / "home"
+    home.mkdir()
+    (tmp_path / "cfg").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HARNESS_HOME", str(home / "harness"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "no-state"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "no-data"))
+    monkeypatch.delenv("HARNESS_OPENCODE_DB", raising=False)
+    monkeypatch.delenv("HARNESS_SESSION_MODEL", raising=False)
+    root = home / "proj"
+    (root / ".opencode").mkdir(parents=True)
+    (root / ".opencode" / "harness.jsonc").write_text(
+        json.dumps({"models": {"model": "acme/configured"}}))
+    db = tmp_path / "opencode.db"
+    con = sqlite3.connect(db)
+    con.execute("CREATE TABLE session_v2 (id TEXT, parent_id TEXT, "
+                "time_archived INTEGER, time_updated INTEGER, model TEXT)")
+    con.execute("INSERT INTO session_v2 VALUES (?, NULL, NULL, ?, ?)",
+                ("ses", 10, json.dumps({"providerID": "acme",
+                                        "id": "last-session"})))
+    con.commit()
+    con.close()
+    monkeypatch.setenv("HARNESS_OPENCODE_DB", str(db))
+
+    from harness.doctor import run
+    assert run(root)["checks"]["user_model"] == "acme/configured"
+
+
 def test_doctor_measures_the_current_db_location(tmp_path, monkeypatch):
     from harness.paths import state_file
     db = state_file(tmp_path, "sessions.db")
@@ -230,3 +264,21 @@ def test_verbose_doctor_adds_budget_and_category_details(tmp_path, monkeypatch):
     out = run(tmp_path, verbose=True)
     assert "budgets" in out["checks"] and isinstance(out["checks"]["categories"], list)
     assert "budgets" not in run(tmp_path)["checks"]
+
+
+def test_doctor_reports_config_errors_and_shell_default(tmp_path, monkeypatch):
+    from harness import risk
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home" / ".harness"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.delenv("HARNESS_MODEL", raising=False)
+    root = tmp_path / "proj"
+    (root / ".opencode").mkdir(parents=True)
+    (root / ".opencode" / "harness.jsonc").write_text("{ not valid json")
+    from harness.doctor import run
+    out = run(root, verbose=True)
+    assert out["ok"] is False
+    assert out["checks"]["config_errors"]
+    assert out["checks"]["config_layers"]["errors"] == out["checks"]["config_errors"]
+    assert out["checks"]["permissions"]["shell_default"] == risk.bash_permission_map()["*"]
+    assert out["checks"]["permissions"]["shell_default"] == "ask"

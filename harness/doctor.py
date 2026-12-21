@@ -143,6 +143,9 @@ def run(root: Path, verbose: bool = False) -> dict:
     c["db_mb"] = round(db.stat().st_size / 1e6, 2) if db else 0.0
     cfg, info = load_config(root)
     c["config_layers"] = info
+    c["config_errors"] = list(info.get("errors") or [])
+    if info.get("errors"):
+        out["ok"] = False
     c["opencode_binary"] = shutil.which("opencode") or (
         "missing (install stock opencode, e.g. `npm create opencode@latest`)")
     # opencode's OWN version, read from the binary: the TUI/plugins panel
@@ -178,7 +181,7 @@ def run(root: Path, verbose: bool = False) -> dict:
     )
     try:
         from . import models as backend
-        c["user_model"] = backend.resolve_model("", cfg)
+        c["user_model"] = backend.resolve_model("", cfg, root=root)
         # A configured default the gateway list does not carry fails the very
         # first `opencode` call (gpt-6.1-terra -> HTTP 400 on this machine).
         # Only judged when a list exists: a never-synced install cannot tell.
@@ -222,9 +225,10 @@ def run(root: Path, verbose: bool = False) -> dict:
         from .config import intents
         c["budgets"] = cfg.get("budgets")
         c["categories"] = intents(cfg)
+        bash_rules = risk.bash_permission_map()
         c["permissions"] = {
-            "shell_default": "allow",
-            "ask_when_destructive": len([v for v in risk.bash_permission_map().values()
+            "shell_default": bash_rules.get("*", "ask"),
+            "ask_when_destructive": len([v for v in bash_rules.values()
                                          if v == "ask"]),
             "destructive_rules": len(risk.DESTRUCTIVE_RULES),
             "sensitive_paths": len(risk.SENSITIVE_PATH_RULES),

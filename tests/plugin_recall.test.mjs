@@ -32,4 +32,9 @@ describe("memory_recall reads the curated lessons file", () => {
     const out = await recallFacts("x", dir, "ses_recall_junk");
     assert.equal(out, "");
   });
+
+  it("does not fall back to unrelated lessons when a substantive query matches nothing", async () => {
+    const out = await recallFacts("postgresql vacuum tuning parameters", dir, "ses_recall_nomatch");
+    assert.equal(out, "");
+  });
 });

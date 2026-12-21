@@ -4,7 +4,11 @@ import assert from "node:assert/strict";
 const {
   detectSecretSpans,
   redactText,
+  redactTextSafe,
   resolveSecret,
+  resolveSecretMeta,
+  stripJsonc,
+  memSecret,
   redactToolResult,
   handleToolResult,
 } = await import("../harness/plugin/harness.ts");
@@ -170,5 +174,135 @@ describe("Secret Broker: identifier-shaped detection", () => {
       const out = redactText(text, "sid-real");
       assert.ok(out.includes("[[hb:"), `${text} -> ${out}`);
     }
+  });
+});
+
+describe("Secret Broker: redaction hardening (B8/C1/C2/A2/A11)", () => {
+  it("leaves ordinary key/camelCase code identifiers alone", () => {
+    for (const text of [
+      '  key = line.slice(0, i).trim()',
+      'const cacheKey = loadKey()',
+      'const skillKey = "abcdef"',
+      'env_key = "abcdef"',
+    ]) {
+      const out = redactText(text, "sid-false-positive");
+      assert.equal(out.includes("[[hb:"), false, `${text} -> ${out}`);
+    }
+  });
+
+  it("redacts short credential values and their derived forms", () => {
+    const sid = "sid-short-derived";
+    const out = redactText("DB_PASSWORD=abc123", sid);
+    const ref = out.match(/\[\[hb:[a-f0-9]{8}-\d+\]\]/)?.[0] ?? "";
+    assert.ok(ref, out);
+    assert.equal(out.includes("abc123"), false, out);
+    assert.equal(resolveSecret(ref, sid), "abc123");
+    const encoded = Buffer.from("abc123", "utf8").toString("base64");
+    const derived = redactText(`payload=${encoded}`, sid);
+    assert.ok(derived.includes(ref), derived);
+    assert.equal(derived.includes(encoded), false, derived);
+  });
+
+  it("rejects code-expression RHS values", () => {
+    for (const text of [
+      "password = checkPassword(user)",
+      "token = req.headers.authorization",
+      "secret = [1, 2]",
+      "secret = {a: 1}",
+      "token = foo, bar",
+      "secret = someValue;",
+    ]) {
+      const spans = detectSecretSpans(text);
+      assert.equal(spans.length, 0, `${text} -> ${JSON.stringify(spans)}`);
+      assert.equal(redactText(text, "sid-code").includes("[[hb:"), false, text);
+    }
+  });
+
+  it("skips existing placeholders for env and scheme assignments", () => {
+    for (const text of [
+      "DB_PASSWORD=[[hb:deadbeef-1]]",
+      'secret: "[[hb:deadbeef-1]]"',
+      "postgres://user:[[hb:deadbeef-1]]@db.example/x",
+    ]) {
+      assert.equal(detectSecretSpans(text).length, 0, text);
+      assert.equal(redactText(text, "sid-placeholder"), text);
+    }
+  });
+
+  it("redactTextSafe fails closed when redaction throws", () => {
+    const secret = "sk-failclosed-1234567890";
+    const bomb = Object.create(null);
+    Object.defineProperty(bomb, "toString", {
+      value: () => { throw new Error(secret); },
+    });
+    const out = redactTextSafe(bomb, "sid-fail-safe");
+    assert.equal(typeof out, "string");
+    assert.equal(out.includes(secret), false, "raw secret must never be returned");
+    assert.equal(out, "[redacted]");
+  });
+
+  it("does not create empty vaults for ordinary output", () => {
+    const sid = "sid-empty-vault-keep";
+    const secret = "sk-keep-vault-1234567890";
+    const first = redactText(secret, sid);
+    const ref = first.match(/\[\[hb:[a-f0-9]{8}-\d+\]\]/)?.[0] ?? "";
+    assert.ok(ref, first);
+    for (let i = 0; i < 64; i++) {
+      redactText(`ordinary output line ${i}`, `sid-empty-vault-fill-${i}`);
+    }
+    assert.equal(resolveSecret(ref, sid), secret);
+    assert.equal(redactText(ref, sid), ref);
+  });
+
+  it("refreshes LRU before eviction at capacity", () => {
+    let target = null;
+    for (let i = 0; i < 70; i++) {
+      const sid = `sid-lru-${i}`;
+      const secret = `sk-lru-${i}-abcdefghijklmnop`;
+      const out = redactText(secret, sid);
+      if (i === 6) {
+        const ref = out.match(/\[\[hb:[a-f0-9]{8}-\d+\]\]/)?.[0] ?? "";
+        assert.ok(ref, out);
+        target = { sid, secret, ref };
+      }
+    }
+    // After 70 fresh sessions the last 64 are resident and session 6 is the
+    // oldest. Hitting it must refresh, not evict and recreate, its vault.
+    assert.ok(target);
+    const refreshed = redactText(target.secret, target.sid);
+    assert.equal(refreshed, target.ref, "existing placeholder must stay stable");
+    const meta = resolveSecretMeta(target.ref, target.sid);
+    assert.ok(meta);
+    assert.equal(meta.value, target.secret);
+  });
+
+  it("stripJsonc preserves string content and strips only real comments/trailing commas", () => {
+    const src = `{
+  // line comment
+  "a": "a // b",
+  "b": "a /* x */ c",
+  "c": "v,}",
+  "d": [1, 2,],
+  "e": "escaped \\" // not a comment",
+  /* block comment */
+  "f": "back\\\\slash",
+}`;
+    const parsed = JSON.parse(stripJsonc(src));
+    assert.equal(parsed.a, "a // b");
+    assert.equal(parsed.b, "a /* x */ c");
+    assert.equal(parsed.c, "v,}");
+    assert.deepEqual(parsed.d, [1, 2]);
+    assert.equal(parsed.e, 'escaped " // not a comment');
+    assert.equal(parsed.f, 'back\\slash');
+  });
+
+  it("memSecret mirrors the Python placeholder-value exemption", () => {
+    assert.equal(memSecret("secret: process.env.SESSION_SECRET"), false);
+    assert.equal(memSecret("api_key: os.environ['X']"), false);
+    assert.equal(memSecret("token: ${TOKEN}"), false);
+    assert.equal(memSecret("password: your-password"), false);
+    assert.equal(memSecret("token: [[hb:deadbeef-1]]"), false);
+    assert.equal(memSecret("secret: abcdef123456"), true);
+    assert.equal(memSecret("GITHUB_TOKEN=ghp_abcdefghijklmnop"), true);
   });
 });

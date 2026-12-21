@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -18,13 +19,8 @@ def user_dir() -> Path:
 
 
 def ledger_path() -> Path:
-    p = user_dir() / "usage.jsonl"
-    p.parent.mkdir(parents=True, exist_ok=True)
-    # Ensure mode 0600 on create; atomic rewrite will preserve it.
-    if not p.exists():
-        p.write_text("")
-        p.chmod(0o600)
-    return p
+    """Pure path constructor: reporting must not create `$HARNESS_HOME` or the file."""
+    return user_dir() / "usage.jsonl"
 
 
 def db_path() -> Path:
@@ -64,11 +60,23 @@ def limits_for(provider: str) -> dict:
 
 
 def _atomic_write(path: Path, lines: list[str]) -> None:
-    """Write lines atomically with mode 0600."""
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text("\n".join(lines) + ("\n" if lines else ""))
-    tmp.chmod(0o600)
-    tmp.rename(path)
+    """Write lines atomically with mode 0600 via a unique temp + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                    dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + ("\n" if lines else ""))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def ingest(db: Path | None = None, ledger: Path | None = None, limit: int = 20000) -> dict:
@@ -240,7 +248,9 @@ def summary(hours: int = 24, by: str = "provider", ledger: Path | None = None,
     since = now - hours * 3600 * 1000
 
     rows = records(ledger) if rows is None else rows
-    filtered = [r for r in rows if r.get("at", 0) >= since]
+    filtered = [r for r in rows
+                if isinstance(r.get("at"), (int, float))
+                and since <= r["at"] <= now]
 
     groups: dict[str, dict] = {}
     for r in filtered:
@@ -308,11 +318,14 @@ def quota_state(provider: str, now: int | None = None, ledger: Path | None = Non
         at = int(rec.get("at") or 0)
         if at <= 0:
             continue
-        if now - at < 60_000:
+        age = now - at
+        if age < 0:
+            continue  # future-dated row (clock skew): never exhaust quota early
+        if age < 60_000:
             calls_1m += 1
-        if now - at < 3_600_000:
+        if age < 3_600_000:
             calls_1h += 1
-        if now - at < 86_400_000:
+        if age < 86_400_000:
             calls_24h += 1
 
     exhausted = False

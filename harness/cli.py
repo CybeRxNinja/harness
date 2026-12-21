@@ -201,7 +201,7 @@ def cmd_mcp(args) -> int:
 
 def cmd_skills(args) -> int:
     from .config import load_config
-    from .store import connect
+    from .store import connect, connect_readonly
     from . import skills as S
     root = _root(args)
     cfg, _ = load_config(root)
@@ -314,132 +314,181 @@ def cmd_skills(args) -> int:
         print(f"staged skill {out['staged']} ({out['id']}, {out['lines']} line(s))")
         print(f"review: harness skills pending    approve: harness skills approve --ids {out['staged']}")
         return 0
-    con = connect(root)
     if args.skills_action == "list":
         for s in S.scan(root, cfg):
             print(f"{s['name']:28s} [{s['tier']}] {s['description'][:80]}")
-    elif args.skills_action == "view":
+        return 0
+    if args.skills_action == "view":
         print(S.view(root, cfg, args.name, args.subpath or ""))
-    elif args.skills_action == "pending":
+        return 0
+    if args.skills_action == "pending":
         from .memory import list_pending
-        for p in list_pending(con):
-            print(f"{p['id']} {p['kind']} {p['name']} — {p['gist']}")
-    elif args.skills_action in ("approve", "reject"):
+        con = connect_readonly(root)
+        if con is None:
+            return 0
+        try:
+            for p in list_pending(con):
+                print(f"{p['id']} {p['kind']} {p['name']} — {p['gist']}")
+        finally:
+            con.close()
+        return 0
+    if args.skills_action in ("approve", "reject"):
         from .memory import memory_file as _memory_file
-        ids = [int(x) for x in args.ids] if args.ids != ["all"] else [
-            r[0] for r in con.execute("SELECT id FROM pending").fetchall()]
-        for pid in ids:
-            if args.skills_action == "approve":
-                from .memory import approve
-                # skill approvals apply file writes
-                row = con.execute("SELECT kind,name,diff FROM pending WHERE id=?", (pid,)).fetchone()
-                if row and row[0].startswith("skill-"):
-                    # A skill is only real where the host advertises it.
-                    # This used to write to ~/.harness/skills/general/, which
-                    # opencode never reads — an approved draft was invisible to
-                    # the model. It now lands in the project's .opencode/skills,
-                    # the same directory `skills add` installs packs into and
-                    # the TUI's Skills row opens.
-                    from .skillpack import SOURCE_FILE, install_root
-                    base = install_root(root) / row[1]
-                    prov_file = base / SOURCE_FILE
-                    owner = ""
-                    if prov_file.is_file():
-                        try:
-                            owner = str(json.loads(prov_file.read_text()).get("repo") or "")
-                        except Exception:
-                            owner = ""
-                    if base.exists() and not owner.startswith("harness-memory"):
-                        # Approving a same-named draft over an imported (or
-                        # hand-written) skill would replace someone else's
-                        # content and its provenance — and `skills update`
-                        # would then have no source to sync from.
-                        why = (f"is imported from {owner}" if owner else
-                               "already exists and was not written by harness")
-                        print(f"refusing {pid}: {row[1]!r} {why} — rename the draft, "
-                              "or delete that skill first")
-                        rc = 1
-                        continue
-                    if row[0] == "skill-create":
-                        base.mkdir(parents=True, exist_ok=True)
-                        (base / "SKILL.md").write_text(row[2])
-                        (base / SOURCE_FILE).write_text(json.dumps({
-                            "repo": "harness-memory",
-                            "ref": "", "commit": "", "path": "",
-                            "license": "MIT", "installed_at": int(time.time()),
-                            "files": ["SKILL.md"],
-                        }, indent=2) + "\n")
-                        print(f"approved {pid} → {base / 'SKILL.md'} (advertised on the next turn)")
+        ids = None if args.ids == ["all"] else [int(x) for x in args.ids]
+        con = connect(root)
+        try:
+            if ids is None:
+                ids = [r[0] for r in con.execute("SELECT id FROM pending").fetchall()]
+            for pid in ids:
+                if args.skills_action == "approve":
+                    from .memory import approve
+                    # skill approvals apply file writes
+                    row = con.execute("SELECT kind,name,diff FROM pending WHERE id=?", (pid,)).fetchone()
+                    if row and row[0].startswith("skill-"):
+                        # A skill is only real where the host advertises it.
+                        # This used to write to ~/.harness/skills/general/, which
+                        # opencode never reads — an approved draft was invisible to
+                        # the model. It now lands in the project's .opencode/skills,
+                        # the same directory `skills add` installs packs into and
+                        # the TUI's Skills row opens.
+                        from .skillpack import SOURCE_FILE, atomic_write, install_root
+                        base = install_root(root) / row[1]
+                        prov_file = base / SOURCE_FILE
+                        owner = ""
+                        if prov_file.is_file():
+                            try:
+                                owner = str(json.loads(prov_file.read_text()).get("repo") or "")
+                            except Exception:
+                                owner = ""
+                        if base.exists() and not owner.startswith("harness-memory"):
+                            # Approving a same-named draft over an imported (or
+                            # hand-written) skill would replace someone else's
+                            # content and its provenance — and `skills update`
+                            # would then have no source to sync from.
+                            why = (f"is imported from {owner}" if owner else
+                                   "already exists and was not written by harness")
+                            print(f"refusing {pid}: {row[1]!r} {why} — rename the draft, "
+                                  "or delete that skill first")
+                            rc = 1
+                            continue
+                        if row[0] == "skill-create":
+                            created = not base.exists()
+                            try:
+                                base.mkdir(parents=True, exist_ok=True)
+                                atomic_write(base / "SKILL.md", row[2])
+                                atomic_write(prov_file, json.dumps({
+                                    "repo": "harness-memory",
+                                    "ref": "", "commit": "", "path": "",
+                                    "license": "MIT", "installed_at": int(time.time()),
+                                    "files": ["SKILL.md"],
+                                }, indent=2) + "\n")
+                            except BaseException:
+                                if created:
+                                    shutil.rmtree(base, ignore_errors=True)
+                                raise
+                            print(f"approved {pid} → {base / 'SKILL.md'} (advertised on the next turn)")
+                        con.execute("DELETE FROM pending WHERE id=?", (pid,))
+                        con.commit()
+                        if row[0] != "skill-create":
+                            print(f"approved {pid}")
+                    else:
+                        # Approvals land in memory_file()'s path,
+                        # <project>/.opencode/harness/MEMORY.md: project state, not a
+                        # committed doc (it used to sit at the project root). It is
+                        # still the file AGENTS.md's precedence chain ranks above
+                        # AGENTS.md — the file moved, the rule did not.
+                        ok = approve(con, pid, _memory_file(root))
+                        print(f"{'approved' if ok else 'missing'} {pid}")
+                else:
                     con.execute("DELETE FROM pending WHERE id=?", (pid,))
                     con.commit()
-                    if row[0] != "skill-create":
-                        print(f"approved {pid}")
-                else:
-                    # Approvals land in memory_file()'s path,
-                    # <project>/.opencode/harness/MEMORY.md: project state, not a
-                    # committed doc (it used to sit at the project root). It is
-                    # still the file AGENTS.md's precedence chain ranks above
-                    # AGENTS.md — the file moved, the rule did not.
-                    ok = approve(con, pid, _memory_file(root))
-                    print(f"{'approved' if ok else 'missing'} {pid}")
-            else:
-                con.execute("DELETE FROM pending WHERE id=?", (pid,))
-                con.commit()
-                print(f"rejected {pid}")
-    con.close()
-    return rc
+                    print(f"rejected {pid}")
+        finally:
+            con.close()
+        return rc
+    return 0
 
 
 def cmd_memory(args) -> int:
-    from .store import connect
+    from .store import connect, connect_readonly
     from . import memory as M
     root = _root(args)
-    con = connect(root)
-    if args.memory_action == "search":
-        for h in M.recall(con, args.query):
-            print(f"- [{h.get('source')}] {h['text'][:300]}")
-    elif args.memory_action == "save":
-        print("saved", M.save_fact(con, args.text, "cli"))
-    elif args.memory_action == "refine":
-        # Stage one evidence excerpt from the session's latest assistant turn.
-        # Two staged excerpts for the same lesson name is what auto-promotes it
-        # into MEMORY.md (see memory.auto_refine) — so a single run stages, and
-        # the memory capture that runs every turn is what accumulates evidence.
-        rows = con.execute("SELECT content FROM messages WHERE session=? AND role='assistant' ORDER BY id DESC LIMIT 1",
-                           (args.session,)).fetchall()
-        ev = rows[0][0][:800] if rows else ""
-        if len(ev) < 50:
-            print("refine needs evidence: no substantial trajectory yet")
-        else:
-            name = args.name or "lesson"
-            pid = M.stage_lesson(con, name, ev, args.gist or ev[:120])
-            n = len(M.evidence(con, name))
-            promoted = M.auto_refine(con, M.memory_file(root))
-            note = (f"promoted to {M.memory_file(root)}" if name in promoted
-                    else f"staged lesson {pid} ({n} evidence excerpt(s); "
-                         f"2 promote it automatically)")
-            print(note)
-    elif args.memory_action == "pending":
+    action = args.memory_action
+    if action == "show":
+        path = M.memory_file(root)
+        print(path.read_text() if path.exists() else f"(no memory yet: {path})")
+        return 0
+    if action == "save":
+        text = args.text or getattr(args, "query", "") or ""
+        if not text.strip():
+            print("memory save needs non-empty text (positional or --text)", file=sys.stderr)
+            return 2
+        con = connect(root)
+        try:
+            print("saved", M.save_fact(con, text.strip(), "cli"))
+        finally:
+            con.close()
+        return 0
+    if action == "search":
+        con = connect_readonly(root)
+        if con is None:
+            return 0
+        try:
+            for h in M.recall(con, args.query):
+                print(f"- [{h.get('source')}] {h['text'][:300]}")
+        finally:
+            con.close()
+        return 0
+    if action == "pending":
         # `memory pending [list|prune]` — the staging queue used to grow
         # without bound: un-promotable buckets are never consumed.
         what = (args.query or "list").strip().lower()
         if what == "prune":
-            out = M.prune_pending(con, args.days, args.keep)
-            print(f"pruned pending: {out['expired']} expired (> {args.days}d), "
-                  f"{out['trimmed']} over the {args.keep}-lesson cap; {out['left']} left")
-        elif what == "list":
-            for p in M.list_pending(con):
-                print(f"{p['id']} {p['kind']} {p['name']} — {p['gist']}")
-        else:
-            print(f"memory pending: unknown action {what!r} — use list|prune")
-            con.close()
-            return 2
-    elif args.memory_action == "show":
-        path = M.memory_file(root)
-        print(path.read_text() if path.exists() else f"(no memory yet: {path})")
-    elif args.memory_action == "prune":
-        print(f"pruned {M.prune(con, args.days)} fact(s) older than {args.days}d")
-    con.close()
+            con = connect(root)
+            try:
+                out = M.prune_pending(con, args.days, args.keep)
+                print(f"pruned pending: {out['expired']} expired (> {args.days}d), "
+                      f"{out['trimmed']} over the {args.keep}-lesson cap; {out['left']} left")
+            finally:
+                con.close()
+            return 0
+        if what == "list":
+            con = connect_readonly(root)
+            if con is None:
+                return 0
+            try:
+                for p in M.list_pending(con):
+                    print(f"{p['id']} {p['kind']} {p['name']} — {p['gist']}")
+            finally:
+                con.close()
+            return 0
+        print(f"memory pending: unknown action {what!r} — use list|prune")
+        return 2
+    con = connect(root)
+    try:
+        if action == "refine":
+            # Stage one evidence excerpt from the session's latest assistant turn.
+            # Two staged excerpts for the same lesson name is what auto-promotes it
+            # into MEMORY.md (see memory.auto_refine) — so a single run stages, and
+            # the memory capture that runs every turn is what accumulates evidence.
+            rows = con.execute("SELECT content FROM messages WHERE session=? AND role='assistant' ORDER BY id DESC LIMIT 1",
+                               (args.session,)).fetchall()
+            ev = rows[0][0][:800] if rows else ""
+            if len(ev) < 50:
+                print("refine needs evidence: no substantial trajectory yet")
+            else:
+                name = args.name or "lesson"
+                pid = M.stage_lesson(con, name, ev, args.gist or ev[:120])
+                n = len(M.evidence(con, name))
+                promoted = M.auto_refine(con, M.memory_file(root))
+                note = (f"promoted to {M.memory_file(root)}" if name in promoted
+                        else f"staged lesson {pid} ({n} evidence excerpt(s); "
+                             f"2 promote it automatically)")
+                print(note)
+        elif action == "prune":
+            print(f"pruned {M.prune(con, args.days)} fact(s) older than {args.days}d")
+    finally:
+        con.close()
     return 0
 
 
@@ -550,7 +599,7 @@ def cmd_usage(args) -> int:
                       f"{out['skipped']} already/malformed")
             else:
                 print(f"usage: ingest skipped: {out.get('error')}", file=sys.stderr)
-        return 0
+        return 0 if out.get("ok") else 1
     if action == "quota":
         from . import models as M
         from .config import load_config
@@ -628,8 +677,11 @@ def cmd_init(args) -> int:
 
 
 def cmd_setup(args) -> int:
+    from .config import load_config
     from .skills import ensure_seed_skills
     from . import models as backend
+    root = _root(args)
+    cfg, _ = load_config(root)
     seeded = ensure_seed_skills(update=bool(getattr(args, "update_skills", False)))
     new = seeded.new  # skills this run actually wrote — the honest count
     if new:
@@ -640,7 +692,7 @@ def cmd_setup(args) -> int:
         print(f"Seed skills installed: 0 new ({len(seeded)} already present)")
     if _find_opencode():
         try:
-            print(f"opencode default model: {backend.resolve_model('', {})}")
+            print(f"opencode default model: {backend.resolve_model('', cfg, root=root)}")
         except RuntimeError as e:
             print(f"WARNING: {e}")
         if not os.environ.get("HARNESS_MOCK"):
@@ -987,12 +1039,12 @@ def cmd_plugin(args) -> int:
 
 
 def cmd_tui(args) -> int:
-    from .skills import ensure_seed_skills
-    ensure_seed_skills()
     if args.dry_run:
         from .agents import agents_dir
         print(f"would: write {agents_dir()}/harness-*.md, install plugin, exec opencode")
         return 0
+    from .skills import ensure_seed_skills
+    ensure_seed_skills()
     if not os.environ.get("HARNESS_MOCK"):
         from . import models as M
         try:
@@ -1256,7 +1308,15 @@ def main(argv=None) -> int:
         build_parser().print_help()
         return 2
     os.environ.setdefault("HARNESS_MOCK", os.environ.get("HARNESS_MOCK", ""))
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except (ValueError, KeyError, FileNotFoundError, PermissionError, OSError) as e:
+        if isinstance(e, KeyError):
+            msg = str(e.args[0]) if e.args else str(e)
+        else:
+            msg = str(e) or e.__class__.__name__
+        print(f"harness: {msg}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,13 +26,17 @@ REMOVED_MODEL_KEYS = ("routes", "pin_agents", "council", "prefer_free",
                       "check_timeout_s", "check_candidates", "judge_timeout_s")
 
 
-def owner_model(cfg: dict) -> tuple[str, str]:
+def owner_model(cfg: dict, root: str | Path | None = None) -> tuple[str, str]:
     """The ONE model this session runs on, and where the choice came from.
 
-    `models.model` when set; otherwise the user's `HARNESS_MODEL`; otherwise
-    the `model` opencode itself runs with. Every harness agent and subagent
-    inherits it — there is no per-role routing. (`"", ""` means no model is
-    configured anywhere.)
+    Live `HARNESS_SESSION_MODEL` when the plugin read the session row, then
+    `models.model`, then the user's `HARNESS_MODEL`, then the `model` opencode
+    itself runs with, then the latest opencode root-session model and the TUI's
+    recent model. Every harness agent and subagent inherits it — there is no
+    per-role routing. (`"", ""` means no model is configured anywhere.)
+
+    `root` scopes the `opencode.json` probe to the project being planned, so
+    an explicit `--root` does not read the caller's cwd by mistake.
     """
     # The live session's selected model is the strongest signal: the user can
     # switch models in the TUI without editing opencode.json, and every
@@ -47,8 +52,18 @@ def owner_model(cfg: dict) -> tuple[str, str]:
     prof = str((cfg or {}).get("model_profile") or "").strip()
     if "/" in prof:  # HARNESS_MODEL=provider/model
         return prof, "HARNESS_MODEL"
-    default = opencode_default_model()
-    return (default, "opencode.json") if default else ("", "")
+    default = opencode_default_model(root)
+    if default:
+        return default, "opencode.json"
+    # Lazy import: models.py imports config at module import time.
+    from .models import _recent_default, last_session_model
+    last = last_session_model()
+    if last:
+        return last, "last-session"
+    recent = _recent_default()
+    if recent:
+        return recent, "recent"
+    return "", ""
 
 # Every key here is read by code. Keys that nothing read (a per-agent `tools`
 # matrix, `tui.theme`/`side_width`, `mcp.max_servers`, `security.allow_remote_sec`
@@ -60,7 +75,6 @@ DEFAULT_CONFIG: dict = {
     "model_profile": "",
     "budgets": {"max_turns": 25, "max_tokens": 120000, "max_cost_usd": 2.0,
                 "max_parallel": 2, "max_depth": 1, "worker_timeout_s": 600},
-    "compress": {"enabled": True, "threshold": 4000, "intensity": "standard"},
     # the documented spawn intents; nothing in code validates against this list
     # (intents() reads it and `harness doctor` reports it) — the agents route
     # by subagent type, not by category
@@ -107,7 +121,7 @@ DEFAULT_CONFIG: dict = {
 # NOTE: there is intentionally no "router" section (retired) and no model
 # chains: every agent inherits the user's configured opencode default model.
 MUTABLE_TOP = {"model_profile", "budgets", "categories", "skills", "memory",
-               "mcp", "compress", "models", "pipeline", "plugin"}
+               "mcp", "models", "pipeline", "plugin"}
 
 # The intent list, with the legacy dict shape (categories.<name>.{reasoning,
 # max_turns}) still accepted so an existing harness.jsonc keeps loading.
@@ -121,10 +135,80 @@ def intents(cfg: dict) -> list[str]:
 
 
 def _strip_jsonc(text: str) -> str:
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    text = re.sub(r"(^|\s)//.*$", "", text, flags=re.M)
-    text = re.sub(r",(\s*[}\]])", r"\1", text)
-    return text
+    """Strip `//`/`/* */` comments and trailing commas outside JSON strings.
+
+    A blind regex cannot do this: `"a // b"`, `"a /* x */ c"` and `"v,}"` are
+    string values, not comments or trailing commas. Scan with string/escape
+    state instead; a quote escaped by a backslash stays inside the string.
+    """
+    out: list[str] = []
+    i, n = 0, len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "/":
+                i += 2
+                while i < n and text[i] not in "\r\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    i += 1
+                i = i + 2 if i + 1 < n else n
+                continue
+        out.append(ch)
+        i += 1
+    cleaned = "".join(out)
+
+    # Pass 2: drop a comma only when the next non-space char closes `}` or `]`.
+    out = []
+    i, n = 0, len(cleaned)
+    in_string = False
+    while i < n:
+        ch = cleaned[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and cleaned[j] in " \t\r\n":
+                j += 1
+            if j < n and cleaned[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _load_jsonc(path: Path) -> dict:
@@ -151,16 +235,26 @@ def user_dir() -> Path:
 
 
 def load_config(project_dir: str | Path = ".") -> tuple[dict, dict]:
-    """Returns (effective, layers_info). Never raises on missing files."""
+    """Returns (effective, layers_info). Never raises on missing files.
+
+    A malformed layer is also non-fatal: it is skipped, its message lands in
+    `info["errors"]`, and a one-line warning goes to stderr so the bad file is
+    noticed without bricking every command (including the one that repairs it).
+    """
     proj = Path(project_dir).resolve()
     cfg = json.loads(json.dumps(DEFAULT_CONFIG))
-    info: dict = {"user": None, "project": None}
+    info: dict = {"user": None, "project": None, "errors": []}
     ufile = user_dir() / "harness.jsonc"
-    udata = _load_jsonc(ufile)
-    if udata:
-        # strip user-only violations silently (project can't set them anyway)
-        cfg = _deep_merge(cfg, udata)
-        info["user"] = str(ufile)
+    try:
+        udata = _load_jsonc(ufile)
+    except ValueError as e:
+        info["errors"].append(str(e))
+        print(f"harness: {e}", file=sys.stderr)
+    else:
+        if udata:
+            # strip user-only violations silently (project can't set them anyway)
+            cfg = _deep_merge(cfg, udata)
+            info["user"] = str(ufile)
     # walk from proj up to $HOME for .opencode/harness.jsonc (nearest wins)
     home = Path.home()
     chain: list[Path] = []
@@ -173,7 +267,12 @@ def load_config(project_dir: str | Path = ".") -> tuple[dict, dict]:
             break
         cur = cur.parent
     for cand in reversed(chain):  # farthest first so nearest wins
-        pdata = _load_jsonc(cand)
+        try:
+            pdata = _load_jsonc(cand)
+        except ValueError as e:
+            info["errors"].append(str(e))
+            print(f"harness: {e}", file=sys.stderr)
+            continue
         # enforce user-only invariant
         for k in USER_ONLY_KEYS:
             pdata.pop(k, None)
@@ -186,6 +285,8 @@ def load_config(project_dir: str | Path = ".") -> tuple[dict, dict]:
     if isinstance(models, dict):
         for key in REMOVED_MODEL_KEYS:
             models.pop(key, None)
+    # Retired dead knob: old configs keep loading, without carrying it forward.
+    cfg.pop("compress", None)
     return cfg, info
 
 
@@ -260,8 +361,9 @@ def set_value(project_dir: str | Path, path: str, value, scope: str = "user") ->
     """Validate, backup, write atomically. Returns a one-line diff summary.
 
     Both scopes write exactly where load_config() reads: the user file
-    (~/.harness/harness.jsonc) and the project file
-    (<root>/.opencode/harness.jsonc).
+    (~/.harness/harness.jsonc) and the nearest existing project file
+    (<root>/.opencode/harness.jsonc), falling back to the resolved project
+    root when no ancestor carries a project layer yet.
     """
     _check_mutable(path)
     if scope not in ("user", "project"):
@@ -271,16 +373,27 @@ def set_value(project_dir: str | Path, path: str, value, scope: str = "user") ->
         # load_config() strips these from the project layer, so accepting the
         # write here would look like it worked and change nothing
         raise PermissionError(f"{top!r} is user-only; use --scope user")
-    dest = project_config_file(project_dir) if scope == "project" else user_dir() / "harness.jsonc"
+    if scope == "project":
+        existing = project_config_files(project_dir)
+        dest = existing[-1] if existing else project_config_file(project_dir)
+    else:
+        dest = user_dir() / "harness.jsonc"
     dest.parent.mkdir(parents=True, exist_ok=True)
     old_data = _load_jsonc(dest) if dest.exists() else {}
+    old_data.pop("compress", None)  # retired knob: a rewrite drops it
     if dest.exists():
-        # project backups belong to the state dir (.gitignore / AGENTS.md only
-        # cover .opencode/harness/backups/, so the old .opencode/backups/ was
-        # a config copy nothing ignored); the user copy stays beside its file
-        bdir = state_file(project_dir, "backups") if scope == "project" else dest.parent / "backups"
+        # project backups belong to the state dir of the project that owns the
+        # target file (.gitignore / AGENTS.md only cover .opencode/harness/
+        # backups/); the user copy stays beside its file.
+        bdir = (state_file(dest.parent.parent, "backups") if scope == "project"
+                else dest.parent / "backups")
         bdir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(dest, bdir / f"harness-{int(time.time())}.jsonc")
+        stamp = time.time_ns()
+        backup = bdir / f"harness-{stamp}.jsonc"
+        while backup.exists():
+            stamp += 1
+            backup = bdir / f"harness-{stamp}.jsonc"
+        shutil.copy2(dest, backup)
 
     parts = path.split(".")
     node = old_data
@@ -292,44 +405,122 @@ def set_value(project_dir: str | Path, path: str, value, scope: str = "user") ->
 
     # validate the result as it will be read (defaults + this file)
     _validate(_deep_merge(json.loads(json.dumps(DEFAULT_CONFIG)), data))
-    tmp = dest.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2) + "\n")
-    tmp.rename(dest)
+    tmp = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=dest.parent, delete=False,
+        prefix=f".{dest.name}.", suffix=".tmp")
+    try:
+        with tmp:
+            tmp.write(json.dumps(data, indent=2) + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp.name)
+        except OSError:
+            pass
+        raise
     return diff_text(path, value)
 
 
+def _require_int(where: str, value, minimum: int = 1) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(f"{where} must be an int >= {minimum}")
+
+
+def _section(cfg: dict, name: str) -> dict:
+    value = cfg.get(name, {})
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+    return value
+
+
 def _validate(cfg: dict) -> None:
-    """Structural checks on the merged config — the last gate before a write."""
-    budgets = cfg.get("budgets") or {}
-    for key in ("max_turns", "max_tokens", "max_parallel", "max_depth"):
-        if key in budgets and not isinstance(budgets[key], int):
-            raise ValueError(f"budgets.{key} must be an int")
-    if "max_cost_usd" in budgets and not isinstance(budgets["max_cost_usd"], (int, float)):
-        raise ValueError("budgets.max_cost_usd must be a number")
+    """Structural checks on the merged config — the last gate before a write.
+
+    Known sections are closed: an unknown nested key is refused so a typo or a
+    retired knob fails the write instead of being stored unread. Map-valued
+    sections keep arbitrary names: `mcp.servers` keys are server names and a
+    legacy dict `categories` keys are intent names.
+    """
+    budgets = _section(cfg, "budgets")
+    known_budgets = {"max_turns", "max_tokens", "max_cost_usd", "max_parallel",
+                     "max_depth", "worker_timeout_s"}
+    for key in sorted(set(budgets) - known_budgets):
+        raise ValueError(f"budgets.{key} is not a known key")
+    for key in ("max_turns", "max_tokens", "max_parallel", "worker_timeout_s"):
+        if key in budgets:
+            _require_int(f"budgets.{key}", budgets[key])
+    if "max_depth" in budgets:
+        _require_int("budgets.max_depth", budgets["max_depth"], 0)
+    if "max_cost_usd" in budgets:
+        v = budgets["max_cost_usd"]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+            raise ValueError("budgets.max_cost_usd must be a number >= 0")
+
     cats = cfg.get("categories")
     if cats is not None and not isinstance(cats, (list, dict)):
         raise ValueError("categories must be a list of intent names")
-    if "worker_timeout_s" in budgets and not isinstance(budgets["worker_timeout_s"], int):
-        raise ValueError("budgets.worker_timeout_s must be an int")
-    if not isinstance(cfg.get("mcp", {}).get("servers", {}) or {}, dict):
+
+    memory = _section(cfg, "memory")
+    known_memory = {"enabled", "cap_lines", "retention_days", "max_facts"}
+    for key in sorted(set(memory) - known_memory):
+        raise ValueError(f"memory.{key} is not a known key")
+    if "enabled" in memory and not isinstance(memory["enabled"], bool):
+        raise ValueError("memory.enabled must be true or false")
+    for key in ("cap_lines", "retention_days", "max_facts"):
+        if key in memory:
+            _require_int(f"memory.{key}", memory[key])
+
+    skills = _section(cfg, "skills")
+    known_skills = {"disabled", "write_approval", "create_dir", "external_dirs"}
+    for key in sorted(set(skills) - known_skills):
+        raise ValueError(f"skills.{key} is not a known key")
+    if "write_approval" in skills and not isinstance(skills["write_approval"], bool):
+        raise ValueError("skills.write_approval must be true or false")
+    for key in ("disabled", "external_dirs"):
+        if key in skills:
+            value = skills[key]
+            if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                raise ValueError(f"skills.{key} must be a list of strings")
+    if "create_dir" in skills and not isinstance(skills["create_dir"], str):
+        raise ValueError("skills.create_dir must be a string")
+
+    plugin = _section(cfg, "plugin")
+    for key in sorted(set(plugin) - {"scope"}):
+        raise ValueError(f"plugin.{key} is not a known key")
+    if "scope" in plugin:
+        scope = plugin["scope"]
+        if not isinstance(scope, str) or scope.strip().lower() not in (
+                "project", "global", "off"):
+            raise ValueError('plugin.scope must be "project", "global" or "off"')
+
+    mcp = _section(cfg, "mcp")
+    for key in sorted(set(mcp) - {"servers"}):
+        raise ValueError(f"mcp.{key} is not a known key")
+    if not isinstance(mcp.get("servers", {}), dict):
         raise ValueError("mcp.servers must be an object")
-    models = cfg.get("models") or {}
-    if not isinstance(models, dict):
-        raise ValueError("models must be an object")
+
+    models = _section(cfg, "models")
     for key in REMOVED_MODEL_KEYS:
         if key in models:
             raise ValueError(f"models.{key} was removed with the model router: "
                              "every agent inherits the session model")
+    known_models = {"model", "sync_ttl_s", "usage_days", "usage_ledger_cap"}
+    for key in sorted(set(models) - known_models - set(REMOVED_MODEL_KEYS)):
+        raise ValueError(f"models.{key} is not a known key")
     chosen = models.get("model")
     if chosen not in (None, ""):
         if not isinstance(chosen, str) or "/" not in chosen:
             raise ValueError("models.model must be a provider/model id")
+    if "sync_ttl_s" in models:
+        _require_int("models.sync_ttl_s", models["sync_ttl_s"], 0)
+    for key in ("usage_days", "usage_ledger_cap"):
+        if key in models:
+            _require_int(f"models.{key}", models[key])
     # The stage plan is validated through the same resolver the CLI and the
     # plugin read, so a bad project override fails the write, not the session.
     _pipeline_plan(cfg)
-    for key in ("sync_ttl_s", "usage_days", "usage_ledger_cap"):
-        if key in models and not isinstance(models[key], int):
-            raise ValueError(f"models.{key} must be an int")
 
 
 def _apply(data: dict, parts: list[str], value) -> dict:

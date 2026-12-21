@@ -6,7 +6,14 @@ import pytest
 
 
 def _project(tmp_path, monkeypatch, name="proj"):
+    # tmp_path as HOME stops the project-config ancestor walk at tmp_path,
+    # before this repo's own .opencode/harness.jsonc.
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "no-data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "no-state"))
+    monkeypatch.delenv("HARNESS_OPENCODE_DB", raising=False)
+    monkeypatch.delenv("HARNESS_SESSION_MODEL", raising=False)
     root = tmp_path / name
     root.mkdir()
     return root
@@ -153,6 +160,26 @@ def test_the_plan_defaults_to_the_session_model(tmp_path, monkeypatch):
     assert "model: acme/session-1 (from opencode.json)" in doc["summary"]
 
 
+def test_the_plan_reads_the_model_from_the_project_root_not_cwd(
+        tmp_path, monkeypatch):
+    from harness.config import load_config
+    from harness.pipeline import effective
+
+    root = _project(tmp_path, monkeypatch)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-cfg"))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "opencode.json").write_text(json.dumps({"model": "cwd/model"}))
+    (root / "opencode.json").write_text(json.dumps({"model": "root/model"}))
+    monkeypatch.chdir(cwd)
+
+    cfg, info = load_config(root)
+    doc = effective(cfg, info, root)
+    assert doc["model"] == "root/model"
+    assert doc["model_source"] == "opencode.json"
+    assert "model: root/model (from opencode.json)" in doc["summary"]
+
+
 def test_another_project_keeps_the_default_plan(tmp_path, monkeypatch):
     """Per project means per project: a sibling checkout must not inherit it."""
     from harness.config import load_config
@@ -195,6 +222,9 @@ def test_config_set_writes_the_project_layer_only(tmp_path, monkeypatch):
 @pytest.mark.parametrize("pipeline", [
     {"stages": {"verfiy": {}}},
     {"stages": {"build": {"enabled": "auto"}}},
+    {"stages": {"plan": {"enabled": 0}}},
+    {"stages": {"plan": {"enabled": 1}}},
+    {"stages": {"plan": {"enabled": "always"}}},
     {"stages": {"plan": {"workers": []}}},
     {"stages": {"build": {"optional": ["code-reviewer"]}}},
     {"stages": {"plan": {"council": "sometimes"}}},
@@ -223,6 +253,40 @@ def test_config_set_refuses_a_bad_stage_value(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         set_value(root, "pipeline.stages.plan.nope", True, "project")
     assert not (root / ".opencode" / "harness.jsonc").exists()
+
+
+@pytest.mark.parametrize("value", [0, 1, None, "always"])
+def test_plan_enabled_refuses_non_bool_non_auto_and_writes_nothing(
+        tmp_path, monkeypatch, value):
+    from harness.config import set_value
+
+    root = _project(tmp_path, monkeypatch)
+    with pytest.raises(ValueError):
+        set_value(root, "pipeline.stages.plan.enabled", value, "project")
+    assert not (root / ".opencode" / "harness.jsonc").exists()
+
+
+def test_plan_enabled_reports_boolean_and_auto_in_json(tmp_path, monkeypatch):
+    from harness.config import load_config
+    from harness.pipeline import effective
+
+    root = _project(tmp_path, monkeypatch)
+    _write_pipeline(root, {"stages": {"plan": {"enabled": True}}})
+    cfg, info = load_config(root)
+    doc = effective(cfg, info, root)
+    plan = next(s for s in doc["stages"] if s["id"] == "plan")
+    assert plan["enabled"] is True
+    assert json.loads(json.dumps(doc))["stages"][1]["enabled"] is True
+    assert "when: always" in doc["summary"]
+
+    auto = _project(tmp_path, monkeypatch, "auto")
+    _write_pipeline(auto, {"stages": {"plan": {"enabled": "auto"}}})
+    cfg, info = load_config(auto)
+    doc = effective(cfg, info, auto)
+    plan = next(s for s in doc["stages"] if s["id"] == "plan")
+    assert plan["enabled"] == "auto"
+    assert json.loads(json.dumps(doc))["stages"][1]["enabled"] == "auto"
+    assert "when: auto (triage decides)" in doc["summary"]
 
 
 def test_check_validates_roles_against_installed_agents(tmp_path, monkeypatch, capsys):

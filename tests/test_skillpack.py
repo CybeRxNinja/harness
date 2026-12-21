@@ -623,3 +623,63 @@ def test_draft_dry_run_shows_text_without_staging(tmp_path):
         assert con.execute("SELECT COUNT(*) FROM pending").fetchone()[0] == 0
     finally:
         con.close()
+
+
+def test_install_pack_failure_rolls_back_new_dir_and_retries(pack, project, monkeypatch):
+    """A failed provenance write leaves no half-installed skill; retry installs."""
+    from harness import skillpack as SP
+    real_replace = SP.os.replace
+    fail = {"on": True}
+
+    def flaky(src, dst):
+        if fail["on"] and Path(dst).name == SOURCE_FILE:
+            raise OSError("disk full (injected)")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(SP.os, "replace", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        install_pack(str(pack), project)
+    target = project / ".opencode" / "skills"
+    assert not (target / "alpha").exists(), "new skill dir must be rolled back"
+    if target.exists():
+        assert not [p for p in target.rglob("*") if p.name.endswith(".tmp")]
+        assert not list(target.glob(f"*/{SOURCE_FILE}"))
+
+    fail["on"] = False
+    rep = install_pack(str(pack), project)
+    assert rep["installed"] == 2
+    assert (target / "alpha" / SOURCE_FILE).is_file()
+    assert not [p for p in target.rglob("*") if p.name.endswith(".tmp")]
+
+
+def test_update_failure_keeps_old_file_atomically_and_retries(pack, project,
+                                                              monkeypatch):
+    from harness import skillpack as SP
+    install_pack(str(pack), project)
+    alpha = project / ".opencode" / "skills" / "alpha" / "SKILL.md"
+    before = alpha.read_text()
+    (pack / "skills" / "alpha" / "SKILL.md").write_text(
+        _skill("Alpha Skill", "Route alpha work; UPDATED"))
+    prov_path = alpha.parent / SOURCE_FILE
+    prov_before = prov_path.read_text()
+
+    real_replace = SP.os.replace
+    fail = {"on": True}
+
+    def flaky(src, dst):
+        if fail["on"] and Path(dst) == alpha:
+            raise OSError("disk full (injected)")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(SP.os, "replace", flaky)
+    with pytest.raises(OSError, match="disk full"):
+        update_installed(str(project))
+    assert alpha.read_text() == before, "failed update must keep the old file intact"
+    assert prov_path.read_text() == prov_before, "provenance is committed last"
+    assert not [p for p in alpha.parent.iterdir() if p.name.endswith(".tmp")]
+
+    fail["on"] = False
+    rep = update_installed(str(project))
+    assert rep["failed"] == 0 and rep["updated"] >= 1
+    assert "UPDATED" in alpha.read_text()
+    assert not [p for p in alpha.parent.iterdir() if p.name.endswith(".tmp")]

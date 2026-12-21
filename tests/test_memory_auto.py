@@ -510,3 +510,130 @@ def test_cli_memory_show_and_refine_use_the_project_memory_file(root, monkeypatc
     con = connect(root)
     assert M.evidence(con, "cli-lesson")
     con.close()
+
+
+def test_memory_md_round_trip_preserves_notes_and_header(root):
+    from harness import memory as M
+    path = M.memory_file(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# MEMORY.md — my notes\n"
+                    "- [a] first lesson\n"
+                    "## Notes\n"
+                    "hand written text that must survive\n"
+                    "- [b] second lesson\n"
+                    "trailing prose after entries\n")
+    assert M.add_lesson(path, "c", "third lesson body", cap_lines=100) is True
+    body = path.read_text()
+    for kept in ("# MEMORY.md — my notes", "- [a] first lesson", "## Notes",
+                 "hand written text that must survive", "- [b] second lesson",
+                 "trailing prose after entries", "- [c] third lesson body"):
+        assert kept in body, kept
+    order = [body.index(s) for s in ("- [a]", "## Notes", "- [b]",
+                                     "trailing prose", "- [c]")]
+    assert order == sorted(order), "non-entry lines keep their original positions"
+    # a refused duplicate does not rewrite the file
+    assert M.add_lesson(path, "c", "third lesson body", cap_lines=100) is False
+    assert path.read_text() == body
+    # the cap trims only the oldest entry lines; notes are never dropped
+    assert M.add_lesson(path, "d", "fourth lesson body", cap_lines=2) is True
+    capped = path.read_text()
+    assert "## Notes" in capped and "hand written text" in capped
+    assert "trailing prose after entries" in capped
+    assert "- [c] third lesson body" in capped and "- [d] fourth lesson body" in capped
+    assert "- [a] first lesson" not in capped and "- [b] second lesson" not in capped
+
+
+def test_memory_writes_use_unique_temp_files_in_same_dir(root, monkeypatch):
+    from harness import memory as M
+    path = M.memory_file(root)
+    seen = []
+    real = M.tempfile.mkstemp
+
+    def spy(*a, **k):
+        fd, name = real(*a, **k)
+        seen.append((k.get("dir"), name))
+        return fd, name
+
+    monkeypatch.setattr(M.tempfile, "mkstemp", spy)
+    assert M.add_lesson(path, "one", "first lesson body") is True
+    assert M.add_lesson(path, "two", "second lesson body") is True
+    assert len(seen) == 2 and len({n for _, n in seen}) == 2, seen
+    assert all(str(d) == str(path.parent) for d, _ in seen), seen
+    assert sorted(p.name for p in path.parent.iterdir()) == ["MEMORY.md"]
+    assert "- [one] first lesson body" in path.read_text()
+    assert "- [two] second lesson body" in path.read_text()
+
+
+def test_concurrent_memory_writes_do_not_share_a_temp_or_tear(tmp_path):
+    import threading
+    from harness import memory as M
+    path = tmp_path / "MEMORY.md"
+    texts = ["# MEMORY.md\n- [a] " + ("x" * 2000) + "\n",
+             "# MEMORY.md\n- [b] " + ("y" * 2000) + "\n"]
+    barrier = threading.Barrier(2)
+    errs = []
+
+    def writer(text):
+        try:
+            barrier.wait(timeout=10)
+            M._atomic_write(path, text)
+        except Exception as e:  # pragma: no cover - shown on failure
+            errs.append(e)
+
+    threads = [threading.Thread(target=writer, args=(t,)) for t in texts]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errs, errs
+    assert path.read_text() in texts, "one writer's complete text wins atomically"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["MEMORY.md"]
+
+
+def test_runtime_memory_settings_clamp_zero_and_negative(con, root):
+    from harness import memory as M
+    M.save_fact(con, "a durable fact that must not be wiped by a bad knob", "chat")
+    assert M.prune(con, 0) == 0
+    assert M.prune(con, -7) == 0
+    assert M.fact_count(con) == 1
+    M.stage_lesson(con, "keep-me", "evidence excerpt", "gist")
+    out = M.prune_pending(con, retention_days=0, cap=-3)
+    assert out["expired"] == 0 and out["left"] == 1, out
+    cfg = {"memory": {"enabled": True, "cap_lines": 0, "max_facts": 0,
+                      "retention_days": -5}}
+    out = M.capture_turn(con, "s1", "Decision: keep the clamped runtime value",
+                         cfg=cfg, root=root)
+    assert out["facts"]
+    assert M.fact_count(con) >= 2, "zero/negative knobs must not trim to nothing"
+    bad = {"memory": {"enabled": True, "cap_lines": "abc", "max_facts": "zzz",
+                      "retention_days": "nope"}}
+    out = M.capture_turn(con, "s1", "Decision: bad values fall back to defaults",
+                         cfg=bad, root=root)
+    assert out["facts"]
+
+
+def test_approve_returns_false_and_keeps_pending_when_lesson_refused(con, root):
+    from harness import memory as M
+    path = M.memory_file(root)
+    secret = "token = ghp_" + "A1b2C3d4E5f6G7h8I9j0"
+    pid = M.stage_lesson(con, "leaky-lesson", secret, "gist")
+    assert M.approve(con, pid, path) is False
+    assert pid in {p["id"] for p in M.list_pending(con)}, "refused row stays staged"
+    assert not path.exists() or "leaky-lesson" not in path.read_text()
+
+
+def test_like_fallback_escapes_wildcards(con):
+    from harness import memory as M
+    M.save_fact(con, "worker_timeout_s default is 600 seconds", "turn")
+    M.save_fact(con, "workerXtimeoutXs default is 600 seconds", "turn")
+    M.save_fact(con, "the discount is 50% for this plan", "turn")
+    M.save_fact(con, "the discount is 500 for this plan", "turn")
+    M.save_fact(con, "path C:\\tmp\\x marker", "turn")
+    con.execute("DROP TABLE facts_fts")
+    con.commit()
+    hits = M.recall(con, "worker_timeout_s", 5)
+    assert [h["text"] for h in hits] == ["worker_timeout_s default is 600 seconds"]
+    hits = M.recall(con, "50%", 5)
+    assert [h["text"] for h in hits] == ["the discount is 50% for this plan"]
+    hits = M.recall(con, "C:\\tmp", 5)
+    assert [h["text"] for h in hits] == ["path C:\\tmp\\x marker"]

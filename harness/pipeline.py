@@ -7,6 +7,8 @@ read this module, so the agent prompt never hard-codes a project's process.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 STAGE_ORDER = ("triage", "plan", "build", "verify", "report")
 
 # Roles opencode provides itself; every other role is installed as a native
@@ -98,8 +100,11 @@ def stages(cfg: dict) -> list[dict]:
         s.update(spec)
 
         if sid == "plan":
-            if s["enabled"] not in (True, False, "auto"):
+            if type(s["enabled"]) is not bool and s["enabled"] != "auto":
                 _fail("stages.plan.enabled", 'must be true, false or "auto"')
+            # Normalize so the JSON document and summary agree: only a real
+            # bool or the literal "auto" survives (0/1 are not accepted).
+            s["enabled"] = (s["enabled"] if type(s["enabled"]) is bool else "auto")
         else:
             if not isinstance(s["enabled"], bool):
                 _fail(f"stages.{sid}.enabled", "must be true or false")
@@ -180,8 +185,8 @@ def effective(cfg: dict, info: dict | None = None, root: str = ".") -> dict:
         # runs with; empty only when no model is configured anywhere. Keeping
         # it in the document is what makes the sidebar row change when the
         # model moves.
-        "model": _owner(cfg)[0],
-        "model_source": _owner(cfg)[1],
+        "model": _owner(cfg, root)[0],
+        "model_source": _owner(cfg, root)[1],
         "stages": stages(cfg),
         "plan_when": plan_when(cfg),
         "max_spawns": max_spawns(cfg),
@@ -190,9 +195,9 @@ def effective(cfg: dict, info: dict | None = None, root: str = ".") -> dict:
     return doc
 
 
-def _owner(cfg: dict) -> tuple[str, str]:
+def _owner(cfg: dict, root: str | Path | None = None) -> tuple[str, str]:
     from .config import owner_model  # config imports this module at import time
-    return owner_model(cfg or {})
+    return owner_model(cfg or {}, root)
 
 
 def summary(doc: dict) -> str:

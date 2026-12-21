@@ -202,3 +202,21 @@ def test_the_row_is_wired_to_the_cli_document_and_cached_by_config_mtime():
     # and the answer is what load() stores for the row
     assert "const plan = await pipelinePlan(directory)" in tui
     assert "data.pipeline = plan.lines" in tui
+
+
+def test_pipeline_spawn_is_trusted_bounded_and_failures_retry():
+    """C7: the plan child runs from `/` with `-P`, is killed on the scan
+    time-box, and a transient failure is cached only for a short retry TTL."""
+    tui = _tui_text()
+    start = tui.index("async function pipelinePlan(directory: string)")
+    body = tui[start:tui.index("\nconst HarnessTui", start)]
+    assert '["python3", "-P", "-m", "harness", "--root", directory, "pipeline", "--json"]' in body
+    assert 'cwd: "/"' in body
+    assert "proc?.kill?.()" in body
+    assert "SCAN_MS" in body
+    assert "PIPELINE_RETRY_MS" in tui
+    assert "until: stages.length ? 0 : Date.now() + PIPELINE_RETRY_MS" in body
+    assert "(pipelineCache.until === 0 || Date.now() < pipelineCache.until)" in body
+    assert "pipelineCache = { key, ...out, until:" in body
+    # no naive cache write that pins a failed lookup forever
+    assert "pipelineCache = { key, ...out }" not in body

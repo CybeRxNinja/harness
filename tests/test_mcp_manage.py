@@ -32,6 +32,18 @@ def test_list_merges_project_and_global_with_project_winning(tmp_path, monkeypat
     assert "s3cret" not in json.dumps(rows), "list never returns secret values"
 
 
+def test_list_honors_legacy_enabled_and_v2_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    from harness import mcp as MC
+    _write(MC.config_file(tmp_path, False), {"mcp": {"servers": {
+        "off": {"type": "local", "command": ["x"], "disabled": True},
+        "on": {"type": "local", "command": ["y"]},
+        "legacy": {"type": "local", "command": ["z"], "enabled": False},
+    }}})
+    rows = {r["name"]: r["enabled"] for r in MC.servers(tmp_path)}
+    assert rows == {"off": False, "on": True, "legacy": False}
+
+
 def test_remove_edits_only_the_mcp_block(tmp_path, monkeypatch):
     """Comments and unrelated keys keep their exact bytes; only mcp is rewritten."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
@@ -164,3 +176,16 @@ def test_cli_mcp_add_passes_parsed_command(tmp_path, monkeypatch, capsys):
                  "--env", "TOKEN=abc", "--no-reload"]) == 0
     assert "added gh" in capsys.readouterr().out
     assert seen[0][-4:] == ["--", "npx", "-y", "server-github"]
+
+
+def test_add_rejects_leading_dash_name_and_url_and_bad_urls(tmp_path, monkeypatch):
+    from harness import mcp as MC
+    monkeypatch.setattr(MC, "_run", lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("opencode must not be called")))
+    for bad_name in ("--global", "-x", "bad name"):
+        r = MC.add(tmp_path, bad_name, command=["x"])
+        assert r["ok"] is False and r["code"] == 2, (bad_name, r)
+    for bad_url in ("--global", "-https://x.example/mcp", "file:///etc/passwd",
+                    "https://x.example/mcp\n--global", "not-a-url"):
+        r = MC.add(tmp_path, "ok", url=bad_url)
+        assert r["ok"] is False and r["code"] == 2, (bad_url, r)

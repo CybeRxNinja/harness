@@ -8,6 +8,7 @@ import pytest
 
 @pytest.fixture()
 def root(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))  # no user model: hermetic
     r = tmp_path / "proj"

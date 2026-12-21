@@ -28,5 +28,8 @@
 Key files: `AGENTS.md` (persona + build ladder + rules, highest precedence),
 `.opencode/harness/MEMORY.md` (auto-promoted lessons, per-project state),
 `harness.jsonc` layers
-(defaults < `~/.harness` < `.opencode/harness.jsonc` < env), budgets enforced.
+(defaults < `~/.harness` < `.opencode/harness.jsonc` < env). Budgets are
+advisory: `budgets.max_turns`, `max_tokens`, `max_cost_usd`, `max_parallel`
+and `max_depth` are accepted but not enforced; `budgets.worker_timeout_s`
+(default 600) is the one enforced budget (it retires abandoned worker rows).
 See `docs/plugin.md` for the opencode plugin install walkthrough.

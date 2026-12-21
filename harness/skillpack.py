@@ -25,9 +25,11 @@ commit and license next to the skill so a review can start from facts.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -49,6 +51,38 @@ AGENTS_FILE = ".harness-agents.json"
 
 class SkillPackError(RuntimeError):
     """A pack could not be read or installed; the message is user-facing."""
+
+
+def atomic_write(path: str | Path, data: bytes | str) -> None:
+    """Write one file atomically: unique temp in the same dir, fsync, replace.
+
+    Existing permissions are preserved; a new file gets 0644 (the mode plain
+    write_bytes/write_text produced under the usual umask). A failed write
+    leaves the old file intact and removes its temp file.
+    """
+    path = Path(path)
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                    dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -474,35 +508,41 @@ def install_pack(spec: str, root: str | Path, *, path: str = "", ref: str = "",
                                      "action": "exists", "reason": "use --update to refresh it"})
             continue
         changed = False
-        if not dry_run:
-            dest.mkdir(parents=True, exist_ok=True)
-        for _path, rel, data in info["files"]:
-            out = dest / rel
-            if out.exists() and out.read_bytes() == data:
-                continue
-            changed = True
+        created_dir = not dest.exists()
+        try:
             if not dry_run:
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(data)
-        if dry_run:
-            # "would update" for an identical skill is a lie about the plan.
-            action = (("would update" if exists else "would install") if changed
-                      else "unchanged")
-        elif not exists:
-            action = "installed"
-        else:
-            action = "updated" if changed else "unchanged"
-        if not dry_run and (changed or not exists):
-            provenance = {
-                "repo": src_id,
-                "ref": fetched.get("ref", ""),
-                "commit": fetched.get("commit", ""),
-                "path": str(md.parent.relative_to(Path(fetched["root"]).resolve())),
-                "license": (entry or {}).get("license", ""),
-                "installed_at": int(time.time()),
-                "files": [rel for _p, rel, _d in info["files"]],
-            }
-            (dest / SOURCE_FILE).write_text(json.dumps(provenance, indent=2) + "\n")
+                dest.mkdir(parents=True, exist_ok=True)
+            for _path, rel, data in info["files"]:
+                out = dest / rel
+                if out.exists() and out.read_bytes() == data:
+                    continue
+                changed = True
+                if not dry_run:
+                    atomic_write(out, data)
+            if dry_run:
+                # "would update" for an identical skill is a lie about the plan.
+                action = (("would update" if exists else "would install") if changed
+                          else "unchanged")
+            elif not exists:
+                action = "installed"
+            else:
+                action = "updated" if changed else "unchanged"
+            if not dry_run and (changed or not exists):
+                provenance = {
+                    "repo": src_id,
+                    "ref": fetched.get("ref", ""),
+                    "commit": fetched.get("commit", ""),
+                    "path": str(md.parent.relative_to(Path(fetched["root"]).resolve())),
+                    "license": (entry or {}).get("license", ""),
+                    "installed_at": int(time.time()),
+                    "files": [rel for _p, rel, _d in info["files"]],
+                }
+                atomic_write(dest / SOURCE_FILE,
+                             json.dumps(provenance, indent=2) + "\n")
+        except BaseException:
+            if not dry_run and created_dir:
+                shutil.rmtree(dest, ignore_errors=True)
+            raise
         report["skills"].append({"id": sid, "name": info["name"], "description": info["description"],
                                  "action": action})
     if wanted and not matched:
@@ -630,6 +670,7 @@ def install_agents(spec: str, root: str | Path, *, path: str = "agents", ref: st
     }
     matched = 0
     prov: dict[str, dict] = dict(existing)
+    prov_dirty = False
     src_id = _source_id(fetched)
     for md in sorted(base.glob("*.md")):
         info = _read_agent(md)
@@ -656,24 +697,24 @@ def install_agents(spec: str, root: str | Path, *, path: str = "agents", ref: st
         changed = (not exists) or dest.read_bytes() != data
         if not dry_run and changed:
             target.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(data)
+            atomic_write(dest, data)
         action = (("would install" if not exists else
                    ("would update" if changed else "unchanged")) if dry_run else
                   ("installed" if not exists else ("updated" if changed else "unchanged")))
-        if changed or not exists:
+        if changed or aid not in existing:
             # Per-agent provenance: one repo for the whole directory meant a
             # second pack's import claimed the first pack's agents, so
             # `skills update` then looked for them in the wrong repo.
             prov[aid] = {"repo": src_id, "ref": str(fetched.get("ref") or ""),
                          "commit": str(fetched.get("commit") or ""),
                          "path": str(md.relative_to(Path(str(fetched["root"])).resolve()))}
+            prov_dirty = True
         report["agents"].append({"id": aid, "action": action})
     if wanted and not matched:
         raise SkillPackError(f"--only matched no agents in {fetched.get('repo') or spec}")
-    wrote = any(a["action"] in ("installed", "updated") for a in report["agents"])
-    if not dry_run and prov and (wrote or legacy):
+    if not dry_run and prov and (prov_dirty or legacy):
         target.mkdir(parents=True, exist_ok=True)
-        sidecar.write_text(json.dumps({
+        atomic_write(sidecar, json.dumps({
             "installed_at": int(time.time()),
             "agents": prov,
         }, indent=2) + "\n")
@@ -733,13 +774,13 @@ def update_agents(root: str | Path, *, global_: bool = False, dry_run: bool = Fa
                  "cached copy — upstream fetch failed (offline?)" if pack.get("stale") else "")
             continue
         if not dry_run:
-            dest.write_bytes(blob)
+            atomic_write(dest, blob)
         prov[aid] = {**meta, "commit": str(pack.get("commit") or meta.get("commit") or "")}
         changed = True
         note(aid, "would update" if dry_run else "updated")
     if not dry_run and prov and (changed or legacy):
-        sidecar.write_text(json.dumps({"installed_at": int(time.time()),
-                                       "agents": prov}, indent=2) + "\n")
+        atomic_write(sidecar, json.dumps({"installed_at": int(time.time()),
+                                          "agents": prov}, indent=2) + "\n")
     return report
 
 
@@ -827,7 +868,8 @@ def update_installed(root: str | Path, *, global_: bool = False,
                    if not (dest / r).exists() or (dest / r).read_bytes() != _d]
         removed = [r for r in (str(f) for f in (row.get("files") or []))
                    if r not in new_files and (dest / r).is_file()]
-        if not changed and not removed:
+        prov_stale = {str(f) for f in (row.get("files") or [])} != set(new_files)
+        if not changed and not removed and not prov_stale:
             note("unchanged",
                  "cached copy — upstream fetch failed (offline?)" if pack.get("stale") else "")
             continue
@@ -836,14 +878,13 @@ def update_installed(root: str | Path, *, global_: bool = False,
                 out = dest / rel_path
                 if out.exists() and out.read_bytes() == data:
                     continue
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(data)
+                atomic_write(out, data)
             for rel_path in removed:
                 (dest / rel_path).unlink(missing_ok=True)
             prov = {k: v for k, v in row.items() if k not in ("id", "dir")}
             prov.update({"commit": pack.get("commit", ""),
                          "installed_at": int(time.time()), "files": new_files})
-            (dest / SOURCE_FILE).write_text(json.dumps(prov, indent=2) + "\n")
+            atomic_write(dest / SOURCE_FILE, json.dumps(prov, indent=2) + "\n")
         note("would update" if dry_run else "updated",
              f"{len(changed)} file(s) changed" + (f", {len(removed)} removed" if removed else ""),
              files=changed, removed=removed)

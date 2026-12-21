@@ -18,7 +18,7 @@ TUI's Plugins panel filters on) only when a `tui` entrypoint exists. A bare
 Release assets must therefore include **both** `server.ts` and `tui.tsx`; see
 `.github/workflows/release.yml`.
 
-## Loader contract (verified against opencode v2.3)
+## Loader contract (verified against the opencode 2.x line, V2 docs v2.5.1)
 
 `PluginModule.load` decodes the module and requires a default-exported **object**
 with a string `id` plus either an `effect` or a `setup` function. Two traps:
@@ -109,7 +109,7 @@ The env key comes from the assignment that created the placeholder
 denied. Disable with `"secrets": {"exec_enabled": false}` in
 `~/.harness/harness.jsonc` (user config only).
 
-## TUI contract (tui.tsx, probed against opencode 2.3)
+## TUI contract (tui.tsx, probed against the opencode 2.x line, V2 docs v2.5.1)
 
 | target | what harness contributes |
 | --- | --- |

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 const { modelsStatusLines, autosyncGate, recallSignature, recallAlreadyCovered,
   recallNormalize, recallInSession, orderSkills, skillKey, dedupeSkills,
-  pluginActive } = await import(
+  pluginActive, manageNeedsConfirm, manageValidationError, sweepStaleWorkers } = await import(
   "../harness/plugin/harness.ts"
 );
 
@@ -164,5 +164,74 @@ describe("autosyncGate", () => {
     assert.equal(state.sessions.size, 200);
     assert.equal(state.sessions.has("ses_0"), false);
     assert.equal(state.sessions.has("ses_new"), true);
+  });
+});
+
+describe("manage confirmation gate and validation", () => {
+  it("requires confirmation for every mutating action and for global targeting", () => {
+    for (const input of [
+      { area: "mcp", action: "add" },
+      { area: "mcp", action: "remove", name: "srv" },
+      { area: "mcp", action: "prune" },
+      { area: "plugin", action: "install" },
+      { area: "plugin", action: "uninstall" },
+      { area: "agents", action: "install" },
+      { area: "agents", action: "uninstall" },
+      { area: "skills", action: "remove", name: "x" },
+      { area: "mcp", action: "list", global: true },
+    ]) {
+      assert.equal(manageNeedsConfirm(input), true, JSON.stringify(input));
+    }
+    for (const input of [
+      { area: "mcp", action: "list" },
+      { area: "plugin", action: "status" },
+      { area: "plugin", action: "path" },
+      { area: "agents", action: "list" },
+      { area: "skills", action: "list" },
+    ]) {
+      assert.equal(manageNeedsConfirm(input), false, JSON.stringify(input));
+    }
+  });
+
+  it("rejects flag-smuggling names, commands and urls before spawning", () => {
+    assert.match(manageValidationError({ area: "nope", action: "list" }), /unknown area/);
+    assert.match(manageValidationError({ area: "mcp", action: "nope" }), /no action/);
+    assert.match(manageValidationError({ area: "mcp", action: "remove", name: "-evil" }), /invalid name/);
+    assert.match(manageValidationError({ area: "skills", action: "remove", name: "a b" }), /invalid name/);
+    assert.match(manageValidationError({ area: "skills", action: "remove" }), /needs a name/);
+    assert.match(manageValidationError({ area: "mcp", action: "remove" }), /needs a name/);
+    assert.match(manageValidationError({ area: "mcp", action: "add", name: "srv" }), /needs `command`/);
+    assert.match(manageValidationError({ area: "mcp", action: "add", name: "srv", command: "x", url: "https://x.test" }), /exactly one/);
+    assert.match(manageValidationError({ area: "mcp", action: "add", name: "srv", command: "--config /etc/x" }), /start with '-'/);
+    assert.match(manageValidationError({ area: "mcp", action: "add", name: "srv", command: "x\nrm -rf /" }), /control characters/);
+    assert.match(manageValidationError({ area: "mcp", action: "add", name: "srv", url: "ftp://x.test" }), /invalid MCP url/);
+    assert.match(manageValidationError({ area: "mcp", action: "add", name: "srv", url: "https://" }), /invalid MCP url/);
+    assert.match(manageValidationError({ area: "mcp", action: "add", name: "srv", url: "-https://x.test" }), /invalid MCP url/);
+    assert.equal(manageValidationError({ area: "mcp", action: "add", name: "srv-1", command: "npx -y pkg" }), "");
+    assert.equal(manageValidationError({ area: "mcp", action: "add", name: "srv.1", url: "https://x.test/mcp" }), "");
+  });
+});
+
+describe("sweepStaleWorkers", () => {
+  it("retires child-less rows at the timeout and child rows at twice the timeout", () => {
+    const calls = [];
+    const db = { run(sql, ...params) { calls.push({ sql, params }); } };
+    const before = Math.floor(Date.now() / 1000);
+    sweepStaleWorkers(db, 600);
+    const after = Math.floor(Date.now() / 1000);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].sql, /status='timeout'/);
+    assert.match(calls[0].sql, /child IS NULL OR child=''/);
+    assert.match(calls[0].sql, /child IS NOT NULL AND child <> ''/);
+    assert.equal(calls[0].params.length, 2);
+    assert.ok(calls[0].params[0] >= before - 600 && calls[0].params[0] <= after - 600);
+    assert.ok(calls[0].params[1] >= before - 1200 && calls[0].params[1] <= after - 1200);
+  });
+
+  it("is a no-op for a non-positive timeout and swallows db errors", () => {
+    let calls = 0;
+    sweepStaleWorkers({ run() { calls += 1; } }, -1);
+    assert.equal(calls, 0);
+    assert.doesNotThrow(() => sweepStaleWorkers({ run() { throw new Error("busy"); } }, 60));
   });
 });

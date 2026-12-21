@@ -29,6 +29,7 @@ import datetime
 import fnmatch
 import json
 import os
+import sqlite3
 import subprocess
 import time
 import urllib.request
@@ -50,18 +51,35 @@ _TIER_ORDER = ("cheap", "mid", "strong")
 # Session default
 # ---------------------------------------------------------------------------
 
-def resolve_model(model: str = "", cfg: dict | None = None) -> str:
-    """Explicit `provider/model` passes through; anything else resolves to the
-    user's configured opencode default. Raises with a fix-it message if none."""
+def resolve_model(model: str = "", cfg: dict | None = None,
+                  root: str | Path | None = None) -> str:
+    """Explicit `provider/model` passes through; otherwise the configured
+    `models.model`, `model_profile`, opencode's default, then the latest
+    opencode session model and the TUI's recent model. Raises with a fix-it
+    message if none.
+
+    `root` scopes the project `opencode.json` probe: an explicit `--root` (or
+    a tool call for another project) must not read the caller's cwd model.
+    """
     cfg = cfg or {}
     if model and "/" in model:
         return model
+    models = cfg.get("models")
+    chosen = models.get("model") if isinstance(models, dict) else ""
+    if isinstance(chosen, str) and chosen.strip():
+        return chosen.strip()
     prof = str((cfg.get("model_profile") or "")).strip()
     if "/" in prof:  # HARNESS_MODEL=provider/model flows through here
         return prof
-    user_default = opencode_default_model()
+    user_default = opencode_default_model(root=root)
     if user_default:
         return user_default
+    last = last_session_model()
+    if last:
+        return last
+    recent = _recent_default()
+    if recent:
+        return recent
     raise RuntimeError(
         "no model configured: set `model` in opencode.json (e.g. "
         "\"model\": \"anthropic/claude-sonnet-4-5\"), export "
@@ -140,6 +158,89 @@ def _recent_state() -> dict:
             if isinstance(k, str) and isinstance(v, str):
                 variants[k] = v
     return {"models": models, "variants": variants}
+
+
+def _parse_session_model(raw) -> str:
+    """`provider/model` from a session row's model JSON; "" if unusable."""
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    try:
+        data = json.loads(text) if isinstance(text, str) else text
+    except Exception:
+        data = text
+    if isinstance(data, str):
+        pid, sep, mid = data.strip().partition("/")
+        return f"{pid}/{mid}" if sep and pid and mid else ""
+    if not isinstance(data, dict):
+        return ""
+    provider = str(data.get("providerID") or "").strip()
+    mid = data.get("id")
+    if not isinstance(mid, str) or not mid.strip():
+        mid = data.get("modelID")
+    mid = str(mid or "").strip()
+    return f"{provider}/{mid}" if provider and mid else ""
+
+
+def last_session_model() -> str:
+    """The model the latest live opencode root session ran, as `provider/model`.
+
+    The TUI's `model.json` recent list can be stale; the session row is the
+    durable record. Reads opencode's DB read-only (`session_v2` first, then an
+    older `session` table), ignoring child/archived/blank rows. Best-effort:
+    missing or unreadable DB/table/column -> "".
+    """
+    path = usage.db_path()
+    try:
+        if not path.exists():
+            return ""
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    except Exception:
+        return ""
+    try:
+        for table in ("session_v2", "session"):
+            try:
+                row = con.execute(
+                    f"SELECT model FROM {table} WHERE parent_id IS NULL "
+                    "AND time_archived IS NULL AND model IS NOT NULL "
+                    "AND model <> '' ORDER BY time_updated DESC LIMIT 1"
+                ).fetchone()
+            except sqlite3.Error:
+                continue
+            model = _parse_session_model(row[0]) if row else ""
+            if model:
+                return model
+        return ""
+    except Exception:
+        return ""
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
+def _recent_default() -> str:
+    """The model the OpenCode TUI used last, as `provider/model`; "" if none.
+
+    Unlike `_recent_state()`, ids containing '/' are kept: the provider/model
+    split is at the first '/', so `kilo/reflection/beam-free` is provider
+    `kilo` and model `reflection/beam-free`.
+    """
+    try:
+        data = json.loads(_recent_state_path().read_text())
+    except Exception:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    for entry in (data.get("recent") or []):
+        if not isinstance(entry, dict):
+            continue
+        pid = entry.get("providerID")
+        mid = entry.get("modelID")
+        if isinstance(pid, str) and isinstance(mid, str) and pid and mid:
+            return f"{pid}/{mid}"
+    return ""
 
 
 def _recent_models() -> list[str]:
@@ -339,8 +440,13 @@ def models_status(cfg: dict, project: str | Path = ".") -> dict:
     age_s = available_age()
     rec = usage.records()
     rows = [classify(m) for m in avail]
+    # Status must answer the same question as `models list`: a model that is
+    # not a tool-calling coding agent (an embedding/tts model) is not runnable,
+    # so it counts nowhere — not in the totals, provider rows, or quotas.
+    eligible = [r for r in rows
+                if r["tool_call"] and not excluded(r["model"])]
     by_prov: dict[str, list[dict]] = {}
-    for row in rows:
+    for row in eligible:
         by_prov.setdefault(row["model"].partition("/")[0], []).append(row)
     providers = sorted(by_prov)
     usage_rows = {str(r.get("key")): r for r in
@@ -372,8 +478,6 @@ def models_status(cfg: dict, project: str | Path = ".") -> dict:
                        "released": cand.get("released") or "",
                        "knowledge": cand.get("knowledge") or "",
                        "deprecated": bool(cand.get("deprecated"))})
-    eligible = [r for r in rows
-                if r["tool_call"] and not excluded(r["model"])]
     warnings: list[str] = []
     if not avail:
         warnings.append("no models — run `harness models sync`")
@@ -391,10 +495,10 @@ def models_status(cfg: dict, project: str | Path = ".") -> dict:
     return {
         "schema": 1,
         "now": int(time.time()),
-        "sync": {"models": len(avail), "providers": len(providers),
+        "sync": {"models": len(eligible), "providers": len(providers),
                  "age_s": age_s, "stale": age_s > ttl,
                  "last_error": str(data.get("error") or "")},
-        "counts": {"available": len(avail),
+        "counts": {"available": len(eligible),
                    "free": sum(1 for r in eligible if r["free"]),
                    "strong_free": sum(1 for r in eligible
                                       if r["free"] and r["tier"] == "strong")},

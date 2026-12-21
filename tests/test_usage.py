@@ -167,3 +167,48 @@ def test_ingest_reads_opencode_model_id_field(tmp_path, monkeypatch):
     rec = U.records(home / "usage.jsonl")[0]
     assert (rec["provider"], rec["model"], rec["variant"]) == (
         "opencode", "cat-jam-free", "max")
+
+
+def test_ledger_path_and_reads_do_not_create_state(tmp_path, monkeypatch):
+    home = tmp_path / "fresh-home"
+    monkeypatch.setenv("HARNESS_HOME", str(home))
+    from harness import usage as U
+    assert U.ledger_path() == home / "usage.jsonl"
+    assert not home.exists()
+    assert U.records() == []
+    assert U.summary(hours=24)["totals"]["calls"] == 0
+    assert U.quota_state("acme")["calls_24h"] == 0
+    assert not home.exists(), "read-only usage calls created HARNESS_HOME"
+    assert not (home / "usage.jsonl").exists()
+
+
+def test_ingest_creates_fresh_home_ledger_with_mode_0600(tmp_path, monkeypatch):
+    home = tmp_path / "fresh-home"
+    monkeypatch.setenv("HARNESS_HOME", str(home))
+    db = _db(tmp_path, [_payload()])
+    from harness import usage as U
+    out = U.ingest(db=db)
+    assert out["ok"] and out["added"] == 1
+    ledger = home / "usage.jsonl"
+    assert ledger.is_file()
+    assert (ledger.stat().st_mode & 0o777) == 0o600
+    assert len(U.records()) == 1
+    assert not [p for p in home.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_summary_and_quota_exclude_future_dated_rows(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    ledger = home / "usage.jsonl"
+    now = int(time.time() * 1000)
+    rows = [
+        {"id": "recent", "at": now - 120_000, "provider": "acme", "cost": 0.5},
+        {"id": "future", "at": now + 10 * 86_400_000, "provider": "acme", "cost": 9.0},
+    ]
+    ledger.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    from harness import usage as U
+    out = U.summary(hours=24, by="provider", ledger=ledger)
+    assert out["totals"]["calls"] == 1 and out["totals"]["cost"] == 0.5
+    state = U.quota_state("acme", now=now, ledger=ledger)
+    assert state["calls_1m"] == 0
+    assert state["calls_1h"] == 1
+    assert state["calls_24h"] == 1

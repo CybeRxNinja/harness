@@ -1,57 +1,131 @@
 # Security
-Lawful-use only. Paths jailed to project root; shell allowlist + 10s timeout;
-200k file cap; 8k tool-output truncation (in memory, no spill file). Secrets are
-env-only and redacted in logs/trajectories, and **never** written to memory
-(`memory.is_secretish` refuses credentials before they reach the facts table).
-`/sec` skills need a scope file (`auth` + network profile, no target ACT until
-ready), audit-logged. Project skills are scanned (prompt-injection/exfil →
-quarantine) and need explicit trust. `--auto` only in trusted checkouts;
-Ask/Plan modes are read-only.
 
-## Approval means "this one is dangerous"
+Live sessions run inside **stock opencode**, and opencode owns the runtime:
+providers, the shell host, tool permission prompts and MCP servers. Harness is
+a plugin plus a local CLI, not a sandbox or a fork. The retired headless path
+was removed: there is no harness shell-allowlist/10s-timeout runner, no 200k
+file cap, no `/sec` scope file, no automatic project-skill scanner/quarantine,
+and no `--auto` mode. The controls below are what the current tree actually
+implements.
 
-Permission prompts are risk-gated, not blanket (`harness/risk.py`). Reads,
-greps, diffs, status checks, fetches, searches and test/lint runs never ask.
-The destructive and irreversible set does:
+## Permissions are opencode-owned and generated strict
 
-- data loss — `rm`/`rmdir`/`shred`/`truncate`/`mkfs`/`dd of=`
-- history and remotes — `git push` (force push reported as such),
-  `reset --hard`, `clean`, `checkout --`, `branch -D`, `filter-branch`
-- host and privilege — `sudo`, `su`, `chown`, `kill`/`pkill`, `reboot`
-- outward-facing — `npm publish`, `twine upload`, `docker push`,
-  `gh release`, deploys, `terraform apply|destroy`, `kubectl`, cloud CLIs
-- unrecoverable data — `DROP TABLE|DATABASE`, `TRUNCATE`, `DELETE FROM`
-  with no `WHERE`
-- installs that land outside the project — `pip`/`pipx` into the interpreter's
-  environment, `playwright install` (browser binaries into `~/.cache`),
-  `apt|dnf|yum|brew|snap|pacman` (OS packages). Project-local `npm install`
-  still runs unattended.
-- harness's own — `plugin uninstall`, `config set`, `memory forget`
+`harness plugin install` renders each native `harness-*.md` agent's
+`permission` block from `harness/risk.py`. opencode evaluates those rules for its own tools; harness's
+native tools are not shell calls and are not covered by `permission.bash`.
 
-Plus two things a command string cannot express: a write to a **sensitive path**
-(`.env*`, `.ssh/`, `.aws/`, `id_rsa`, `.netrc`, `.git/config`, CI workflows) and
-a write **outside the project root**, which checkpoints cannot undo
-(`external_directory`). Every verdict carries the reason a human needs
-("publishes commits to a remote; other people may already have them"), so the
-owner decides on facts instead of a generic yes/no.
+- `bash_permission_map()` starts from **`"*": "ask"`**. Only the narrow
+  read-only/test allowlist (`ls`, `cat`, `grep`, `git status|diff|log`, `pytest`,
+  `python -m pytest`, `ruff`, `mypy`, `harness doctor`, …) is allowed without
+  a prompt. Unknown commands ask.
+- The broad interpreter/wrapper allows (`python`, `python3`, `node`, `bun`,
+  `pnpm`, `env`, `bash`, `sh`) were removed. Destructive rules and wrapper/flag
+  forms are written last (opencode matches last-match-wins), so
+  `git -C . push`, `find . -delete`, `bash -c`, `sh -c`, `python -c`,
+  `python3 -c`, `node -e`, `bun -e`, `env …` and `xargs …` ask.
+- Agents whose bundled definition marks them read-only get `edit: deny`; the
+  bundled definitions set `external_directory: ask` on all but `plan`. `bash`
+  stays an ask-map rather than `deny` so opencode still advertises its `shell`
+  tool (a host requirement for some providers' free tier); the map decides
+  what actually prompts.
 
-You can pre-flight a command without running it:
+Harness does not intercept arbitrary shell strings before opencode runs them.
+Its classifier (`risk.assess` / `risk.assess_many` / the native `risk_check`
+tool / `harness risk check "<cmd>" --json`) is the shared description of
+"safe / elevated / destructive":
 
-```bash
-harness risk check "rm -rf ./dist" --json
-```
+- Destructive rules win outright: data loss, history rewrites, privilege/host
+  changes, publishes/deploys/spends, installs outside the project, raw-script
+  pipes, destructive SQL, and harness's own irreversible verbs.
+- A compound shell string (any `; & | ` < > ( ) { }`, newline or `$(`) is
+  classified as `shell` before any tool-word shortcut, so
+  `read a.py && rm -rf ~` is destructive rather than a read.
+- Writes to sensitive paths (`.env*`, `.ssh/`, `.aws/`, keys, `.git/config`, CI
+  workflows) are destructive; writes outside the project root are
+  `external_directory` asks; scratch writes to `/tmp` are elevated asks because
+  checkpoints cannot undo them.
+- Every verdict carries the reason shown to the owner. `risk_check` records its
+  last result in project UI state for the sidebar.
 
-The same output is available to live agents through the native `risk_check`
-plugin tool, whose last result can appear in the sidebar Memory detail.
+## Plugin trust boundaries
 
-Scratch that escapes the project follows the same rule: a `> /tmp/...`
-redirect, `tee /tmp/...`, or running a script out of `/tmp` asks as *elevated*
-(not irreversible) because checkpoints only cover the project — and the reason
-tells the worker where the file belongs (`.opencode/temp/`, inside the
-work directory). Reads of `/tmp` are still plain reads. The plugin also
-*redirects* rather than only asks: a `shell` command naming `/tmp` or
-`/var/tmp` is rewritten to the project's `.opencode/temp/` before it runs, so
-the ask above is the backstop for the paths a rewrite cannot see (`/tmpfile`
-names, or a host without plugin hooks).
+- **Project opt-in.** The plugin is inert unless the project is opted in
+  (`.opencode/harness.jsonc` or `.opencode/harness/`, or `plugin.scope` set to
+  `global`). In an inactive project it registers no tools, seeds no skills and
+  writes no state.
+- **Subprocesses do not trust the project cwd.** Plugin helpers spawn
+  `python3 -P -m harness --root <directory> …` (or `python3 -P -c …`) from a
+  trusted `cwd` (`/`), so a repo-controlled `harness/` package cannot shadow
+  the installed module and forge CLI answers or the secret policy. Child
+  stdout/stderr are stream-read with a hard 64 KiB cap and a kill timer. The
+  TUI's `pipelinePlan` uses the same `-P`/`--root`/`cwd: "/"` form, kills the
+  child at its scan time-box, and caches a failed lookup only for a short
+  retry TTL instead of pinning it for the session.
+- **Secret Broker.** Credential-shaped spans in tool output are replaced with
+  per-session placeholders (`[[hb:…]]`) and remembered in a bounded LRU vault
+  (64 sessions). Redaction fails closed: if the redactor throws,
+  `redactTextSafe` returns `[redacted]` rather than raw text. Auto-memory
+  capture redacts transcript text before writing history and suppresses a row
+  if credential shapes still remain; facts/lessons refuse secrets by
+  construction. The project state directory and `sessions.db` (+ WAL/SHM) are
+  created/chmodded `0700`/`0600`.
+- **`secret_exec` is default-deny and keeps the value out of argv.** It accepts
+  only `curl`, one `[[hb:…]]` reference in `argv`, and a host grant for that
+  env key in `~/.harness/secret-grants.json` (strict JSON, exact host or
+  host:port, no wildcards/userinfo, 64 KiB cap, rejects group/world-writable
+  files). The Python policy (`harness/secrets.py`) allowlists a narrow curl
+  flag set, rejects file/proxy/redirect options and control characters, and
+  returns approved URL origins/indices. The plugin re-parses those URLs after
+  substitution and requires the same origin with no userinfo. The approved
+  request is converted to a `curl -q -K -` config fed on **stdin**, so the
+  secret never appears in `/proc/<pid>/cmdline`; `runSecret` spawns curl from
+  `/` with a stripped env, streams capped output, kills on timeout/overflow,
+  and redacts the result before returning it. `secrets.exec_enabled: false`
+  disables the tool.
+- **`manage` confirmation gates.** `manage` relays to the CLI with an argv list
+  (no shell). Every mutating action (`mcp add|remove|prune`,
+  `plugin install|uninstall`, `agents install|uninstall`, `skills remove`) and
+  any `global: true` call previews and changes nothing unless `confirm: true`;
+  `dry_run: true` always previews. Names, URLs, commands, env keys and header
+  names are validated before spawning (no leading-dash argv smuggling, no
+  control characters). `mcp list` reports env/header **keys** only, and adding
+  env/headers narrows `opencode.json` to `0600`.
+- **Skill reads stay inside the skill.** `skill_view` rejects lexical `..` and
+  absolute paths, then resolves symlinks with `realpath` and requires the real
+  target to remain under the skill directory (parity with Python
+  `skills.view`); a symlink escaping to a key file returns nothing.
+- **Temp confinement.** Plugin setup points `TMPDIR`/`TMP`/`TEMP` at
+  `<project>/.opencode/temp`, and the `execute.before` hook rewrites `/tmp` /
+  `/var/tmp` tokens in shell-tool commands to that directory (when the project
+  path has no whitespace; otherwise TMPDIR confinement still applies). The `risk.py` scratch
+  ask remains the backstop for shapes a rewrite cannot see.
+- **MCP is opencode-owned.** Servers, their processes and their tool
+  permissions live in opencode's config/runtime; harness only lists/adds/removes
+  entries on request and never prints secret values. Treat adding a server as
+  installing a host process: only on the owner's request, with secrets supplied
+  from the environment rather than pasted into chat.
 
-MCP stays ask-by-default with `audit`.
+## Known residuals
+
+These are limits of the current shape, not hidden guarantees:
+
+- **No agent-permission API in the plugin surface.** Harness cannot ask
+  opencode which agent/permissions are calling a native tool. The generated
+  `edit: deny` applies to opencode's own edit tool, not to `manage`, and
+  `confirm: true` is supplied by the model, not by a human prompt. The confirm
+  gate therefore prevents a model slip from silently mutating, not a
+  determined/prompt-injected model; treat mutating `manage` calls as
+  host-changing and keep shell/tool permissions in opencode as the outer gate.
+- **Cross-process UI state is last-writer-wins.** `writeUiState` serializes
+  updates inside one process and writes a unique temp file + atomic rename, so
+  in-process callers do not tear or clobber each other. Two separate opencode
+  processes updating `ui-state.json` concurrently can still lose one update
+  (the file is cosmetic panel state).
+- **Redaction is pattern-based defense in depth.** It aims to catch credential
+  assignments/identifiers and known vault values, and fails closed on its own
+  error; it is not a proof that no secret-shaped text can ever pass. Do not
+  paste secrets into prompts or logs.
+- **The classifier is advisory for opencode's shell.** The generated permission
+  map is what makes unknown/compound/wrapped commands ask; `risk_check` gives
+  the model and owner a verdict/reason but does not itself execute or veto a
+  host shell request.

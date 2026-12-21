@@ -1,7 +1,7 @@
 # Config (self-managed)
 Layers: defaults < `~/.harness/harness.jsonc` < `.opencode/harness.jsonc`
 < env (`HARNESS_MODEL`, a full `provider/model` id). JSONC. Agent-mutable:
-model_profile|budgets|categories|skills|memory|mcp|compress|models|pipeline.
+model_profile|budgets|categories|skills|memory|mcp|models|pipeline.
 Denied: secrets|token|trusted_project_dirs|mcp_env_allowlist|security (+ any
 api_key path — models live in opencode, never here; there is no `router`).
 
@@ -16,13 +16,12 @@ those are marked **accepted, not enforced**. The full surface:
 | `budgets.max_depth` | **accepted, not enforced** — same stub |
 | `budgets.worker_timeout_s` | retires abandoned `queued`/`running` worker rows (default 600s) |
 | `categories` | the documented spawn intents; nothing validates against the list (the agents route by subagent type) |
-| `compress.enabled` / `threshold` / `intensity` | **accepted, not enforced** — condensing is a fixed 4000-char threshold (`harness/plugin/harness.ts:37`) |
 | `skills.write_approval` / `disabled` / `external_dirs` / `create_dir` | skill store behavior |
 | `memory.enabled` / `cap_lines` / `max_facts` / `retention_days` | what is remembered and for how long |
 | `mcp.servers` | **accepted, not enforced** — MCP servers come from opencode's own config, so no `mcp.*` block is needed (see `docs/mcp.md`) |
 | `pipeline` | the per-project stage plan read by the orchestrator at task start: stages, workers, planning triggers, spawn budget (see below) |
 | `plugin.scope` | `project` (default: only opted-in projects), `global` (every opencode session) or `off`; `harness init` / `harness plugin enable/disable` write the project layer, and `harness doctor` reports whether the plugin acts here |
-| `security.shell_allowlist` | **accepted, not enforced** — the generated permission map comes from `risk.bash_permission_map()` (`harness/risk.py:346`), which never sees the allowlist |
+| `security.shell_allowlist` | **accepted, not enforced** — the generated permission map comes from `risk.bash_permission_map()` (`harness/risk.py:386`), which never sees the allowlist |
 
 `categories` is a **list** (the legacy `{"quick": {"reasoning": …}}` dict still loads, its keys are
 used as the intent list).
@@ -66,8 +65,9 @@ summary the orchestrator reads (`harness pipeline` prints
 `harness-test-engineer`, not `test-engineer`).
 
 The document also carries the effective model (`unresolved` when none is
-configured) and its `model_source` (`session`, `models.model`, `HARNESS_MODEL` or
-`opencode.json`): the one model every worker inherits. That keeps the plan
+configured) and its `model_source` (`session`, `models.model`, `HARNESS_MODEL`,
+`opencode.json`, `last-session` or `recent`): the one model every worker
+inherits. That keeps the plan
 complete for the agent and lets the sidebar row change when the owner changes
 only the model.
 
@@ -115,7 +115,7 @@ harness config set pipeline.max_spawns 4 --scope project
 
 ## Shell permissions are generated, not shipped
 
-`harness.plugin install` renders `permission.bash`/shell permissions for every native `harness-*` agent from `harness/risk.py`, so the policy the model is told about and the rule opencode enforces are derived from the same generator:
+`harness plugin install` renders `permission` blocks for every native `harness-*` agent as Markdown from `harness/risk.py`. opencode evaluates those rules for its own tools; the map is strict by default and derived from the same generator as `risk.assess` / `risk_check`:
 
 ```yaml
 permissions:
@@ -126,24 +126,19 @@ permissions:
   - {action: "websearch", resource: "*", effect: "allow"}
   - {action: "subagent", resource: "*", effect: "allow"}
   - {action: "external_directory", resource: "*", effect: "ask"}
-  - {action: "shell", resource: "*", effect: "allow"}
+  - {action: "shell", resource: "*", effect: "ask"}
+  - {action: "shell", resource: "ls *", effect: "allow"}
+  - {action: "shell", resource: "cat *", effect: "allow"}
+  - {action: "shell", resource: "pytest *", effect: "allow"}
+  - {action: "shell", resource: "git status *", effect: "allow"}
   - {action: "shell", resource: "rm *", effect: "ask"}
   - {action: "shell", resource: "git push *", effect: "ask"}
+  - {action: "shell", resource: "git -C * push*", effect: "ask"}
 ```
 
-A blanket `"ask"` prompted about a grep exactly as loudly as about
-`git push --force`, which trains the owner to approve reflexively and makes the
-prompt meaningless. The generated map is permissive by default and asks **only**
-for the destructive/irreversible set (deletes, `git push`/`reset --hard`,
-`sudo`, publishes, deploys, `terraform apply`, `DROP TABLE`, remote-script
-pipes, config writes). opencode evaluates patterns
-last-match-wins, so the catch-all is written first and the asks after it, in
-both a bare and an argument form (`rm` and `rm *`).
+`bash_permission_map()` starts with a strict `"*": "ask"` catch-all. Only the narrow explicit read-only/test allowlist (`ls`, `cat`, `grep`, `git status|diff|log`, `pytest`, `python -m pytest`, `ruff`, `mypy`, `harness doctor`, …) is allowed without a prompt, in both bare and `*` forms. The broad interpreter/wrapper allows (`python`, `python3`, `node`, `bun`, `pnpm`, `env`, `bash`, `sh`) were removed. Destructive rules and wrapper/flag/scratch patterns are written last — opencode evaluates patterns last-match-wins — so an unknown command or a form like `git -C . push`, `find . -delete`, `bash -c`, `node -e`, `env …` or `xargs …` asks the owner. `allow_safe=False` drops even the safe allowlist, leaving the strict ask map for every shell command. `security.shell_allowlist` is accepted but not enforced; the generator never reads it.
 
-`deny` floors survive auto-approve by design — `edit: deny` on the read-only
-agents stays denied instead of becoming a question a "yes" could unlock. A
-permission object you wrote yourself is never replaced; only a bare string (a
-former harness default) is regenerated, and the migration says so on stderr.
+`deny` floors survive auto-approve by design — `edit: deny` on the read-only agents stays denied instead of becoming a question a "yes" could unlock. `bash` remains an ask-map rather than `deny` so opencode still advertises its `shell` tool (a provider requirement), while the map decides what actually prompts. Only the managed `harness-*.md` files are written; the user's own agent files and `opencode.json` are never modified.
 
 Ask the classifier directly instead of guessing:
 
@@ -163,10 +158,12 @@ about an unfamiliar command is ask the human.
 
 You choose ONE model; harness does not route it. Every agent and subagent
 inherits the model the **live session is actually running** — the session row
-is the only durable record, so a TUI switch wins. `models.model`,
-`HARNESS_MODEL` and `opencode.json`'s `model` are fallbacks for a call with no
-live session. No agent file carries a `model:` line and the orchestrator never
-passes a `model` field, so a worker cannot drift to a different model.
+is the only durable record, so a TUI switch wins. With no live session,
+`models.model`, `HARNESS_MODEL` and `opencode.json`'s `model` are fallbacks,
+followed by the latest opencode root-session model (`last-session`) and the
+TUI's `model.json` recent entry (`recent`). No agent file carries a `model:`
+line and the orchestrator never passes a `model` field, so a worker cannot
+drift to a different model.
 
 ```jsonc
 {"models": {"model": "anthropic/claude-sonnet-4-5"}}

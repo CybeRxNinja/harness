@@ -1,7 +1,7 @@
 // Harness plugin for STOCK opencode v2. Installed by `harness plugin install`
 // into ~/.config/opencode/plugins/ (auto-discovered, no config entry needed).
 //
-// Loader contract (probed through opencode v2.3, PluginModule.load + PluginSupervisor):
+// Loader contract (probed on the opencode 2.x line, re-verified against the V2 docs for v2.5.1; PluginModule.load + PluginSupervisor):
 //   * The default export must be an object shaped { id, setup } (or
 //     { id, effect }); anything else fails the load with
 //     "Plugin must export a default definition with an id and an effect or
@@ -40,6 +40,8 @@ type Rec = Record<string, any>
 
 const CONDENSE_OVER = 4000
 const MAX_SKILL_CHARS = 12000
+const CHILD_OUTPUT_CAP = 65536
+const MIN_SECRET_VALUE_LEN = 6
 // A condensation must pay for its own marker. A live session showed
 // "condensed 0% (6357 → 6352)": 5 chars saved, ~90 chars of notice added, so
 // the "condensed" output was longer than the raw one. A body that already
@@ -95,14 +97,106 @@ function sessionSalt(sessionID: string): string {
 }
 
 function getVault(sessionID: string) {
+  const existing = SECRET_VAULTS.get(sessionID)
+  if (existing) {
+    // Refresh LRU: a session actively using its secrets must not age out
+    // behind idle sessions that merely ran ordinary redaction.
+    SECRET_VAULTS.delete(sessionID)
+    SECRET_VAULTS.set(sessionID, existing)
+    return existing
+  }
   if (SECRET_VAULTS.size >= MAX_VAULT_SESSIONS) {
     const oldest = SECRET_VAULTS.keys().next().value
     if (oldest !== undefined) SECRET_VAULTS.delete(oldest)
   }
-  if (!SECRET_VAULTS.has(sessionID)) {
-    SECRET_VAULTS.set(sessionID, { salt: sessionSalt(sessionID), byId: new Map(), byValue: new Map(), envKeyById: new Map(), next: 1 })
+  const created = { salt: sessionSalt(sessionID), byId: new Map(), byValue: new Map(), envKeyById: new Map(), next: 1 }
+  SECRET_VAULTS.set(sessionID, created)
+  return created
+}
+
+/**
+ * Strip `//`/`/* *\/` comments and trailing commas outside JSON strings,
+ * matching `_strip_jsonc()` in harness/config.py. A blind regex corrupts
+ * `"a // b"`, `"a /* x *\/ c"` and `"v,}"`: scan with string/escape state.
+ */
+function stripJsonc(text: string): string {
+  const src = String(text ?? "")
+  const out: string[] = []
+  let i = 0
+  let inString = false
+  const n = src.length
+  while (i < n) {
+    const ch = src[i]
+    if (inString) {
+      out.push(ch)
+      if (ch === "\\" && i + 1 < n) {
+        out.push(src[i + 1])
+        i += 2
+        continue
+      }
+      if (ch === '"') inString = false
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out.push(ch)
+      i += 1
+      continue
+    }
+    if (ch === "/" && i + 1 < n) {
+      const nxt = src[i + 1]
+      if (nxt === "/") {
+        i += 2
+        while (i < n && src[i] !== "\r" && src[i] !== "\n") i += 1
+        continue
+      }
+      if (nxt === "*") {
+        i += 2
+        while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) i += 1
+        i = i + 1 < n ? i + 2 : n
+        continue
+      }
+    }
+    out.push(ch)
+    i += 1
   }
-  return SECRET_VAULTS.get(sessionID)!
+  const cleaned = out.join("")
+  const out2: string[] = []
+  i = 0
+  inString = false
+  const m = cleaned.length
+  while (i < m) {
+    const ch = cleaned[i]
+    if (inString) {
+      out2.push(ch)
+      if (ch === "\\" && i + 1 < m) {
+        out2.push(cleaned[i + 1])
+        i += 2
+        continue
+      }
+      if (ch === '"') inString = false
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out2.push(ch)
+      i += 1
+      continue
+    }
+    if (ch === ",") {
+      let j = i + 1
+      while (j < m && (cleaned[j] === " " || cleaned[j] === "\t" || cleaned[j] === "\r" || cleaned[j] === "\n")) j += 1
+      if (j < m && (cleaned[j] === "}" || cleaned[j] === "]")) {
+        i += 1
+        continue
+      }
+    }
+    out2.push(ch)
+    i += 1
+  }
+  return out2.join("")
 }
 
 function callSessionId(event: Rec): string {
@@ -135,9 +229,7 @@ async function loadSecretsConfig(): Promise<{enabled: boolean; execEnabled: bool
     } catch {
       return { enabled: true, execEnabled: true }
     }
-    const stripped = raw
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|\s)\/\/.*$/gm, "$1")
+    const stripped = stripJsonc(raw)
     const secretsMatch = stripped.match(/"secrets"\s*:\s*\{([^}]*)\}/)
     if (!secretsMatch) return { enabled: true, execEnabled: true }
     const blk = secretsMatch[1]
@@ -167,26 +259,30 @@ const DETECT_PREFIXES = [
 const DETECT_JWT = /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/
 const DETECT_PEM = /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/
 const DETECT_BEARER = /(Bearer\s+)([A-Za-z0-9._~+/=-]{10,})/
-const DETECT_ENV_ASSIGN = /\b(api[_-]?key|password|passwd|secret|token|access_key|private_key|client_secret)\b\s*[:=]\s*(\S{8,})/i
+const DETECT_ENV_ASSIGN = /\b(api[_-]?key|password|passwd|secret|token|access_key|private_key|client_secret)\b\s*[:=]\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"'`]+))/i
 const DETECT_SCHEME_PASSWORD = /([a-z][a-z0-9+.-]*:\/\/[^:]+):([^@]+)@/
 // A real identifier, not just the keyword: GITHUB_TOKEN=ghp_... must yield the
 // env key so the broker can match a grant. Values may be quoted; the span is
 // the inner value only.
-const DETECT_ENV_IDENT = /\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\n]{8,})"|'([^'\n]{8,})'|([^\s"'`]{8,}))/g
+const DETECT_ENV_IDENT = /\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s"'`]+))/g
 // A credential name carries the credential word as a whole token. The old
 // substring rule saw `pat` inside `compatibility_date` and `path`, and `auth`
 // inside `author`, so reading wrangler.toml returned
 // compatibility_date = "[[hb:…]]" — the model then cannot read (or safely
-// edit) a config it was asked to inspect.
-const CRED_TOKEN = /(?:^|[_-])(?:key|token|secret|password|passwd|credential|private|auth|pat)$/i
-const CRED_CAMEL = /(?:Key|Token|Secret|Password|Passwd|Credential|Pat)$/
-const CRED_BARE = /^(?:api_?key|auth|pat|pgpassword|password|passwd|secret|token)$/i
+// edit) a config it was asked to inspect. Bare `key` and arbitrary camelCase
+// `*Key` (`cacheKey`, `skillKey`, `env_key`) are ordinary code identifiers,
+// not credential names: only real credential tokens (and compound key names
+// like `API_KEY`/`apiKey`) count.
+const CRED_TOKEN = /(?:^|[_-])(?:token|secret|password|passwd|credential|private|auth|pat)$/i
+const CRED_CAMEL = /(?:Token|Secret|Password|Passwd|Credential|Pat)$/
+const CRED_KEY_PAIR = /(?:^|[_-])(?:api|access|private|secret|client|auth|signing|encryption|master)[_-]?key$/i
+const CRED_BARE = /^(?:api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret|auth|pat|pgpassword|password|passwd|secret|token|credential)$/i
 const CRED_NOT = /(?:[_-](?:path|dir|file|url|uri|name|id|type|date|author))$/i
 
 function isCredentialName(name: string): boolean {
   const n = String(name ?? "").trim()
   if (!n || CRED_NOT.test(n)) return false
-  return CRED_BARE.test(n) || CRED_TOKEN.test(n) || CRED_CAMEL.test(n)
+  return CRED_BARE.test(n) || CRED_TOKEN.test(n) || CRED_CAMEL.test(n) || CRED_KEY_PAIR.test(n)
 }
 
 /** Values that are plainly not credentials: dates, versions, flags, paths. */
@@ -202,6 +298,17 @@ function looksNonSecret(value: string): boolean {
 }
 
 const EXEMPT_VALUES = /\b(process\.env|os\.(?:environ|getenv)|env(?:iron)?\[|\$\{?[A-Za-z_]|<[^<>]{1,}>|your[_-]|xxx+|\*{3,}|\.{3,}|redacted|changeme|placeholder|example)\b|\[\[hb:[a-f0-9]{8}-\d+\]\]/i
+
+/** Reject code-expression RHS punctuation and non-value shapes; returns the
+ * value to redact or null. */
+function cleanSecretValue(value: string): string | null {
+  const v = String(value ?? "")
+  if (!v || v.length < MIN_SECRET_VALUE_LEN) return null
+  if (/[()\[\]{}.,;]/.test(v)) return null
+  if (looksNonSecret(v)) return null
+  if (EXEMPT_VALUES.test(v)) return null
+  return v
+}
 
 function detectSecretSpans(text: string): Array<{start:number;end:number;envKey?:string}> {
   const spans: Array<{start:number;end:number;envKey?:string}> = []
@@ -239,13 +346,11 @@ function detectSecretSpans(text: string): Array<{start:number;end:number;envKey?
     let m: RegExpExecArray | null
     while ((m = regex.exec(t)) !== null) {
       const full = m[0]
-      const value = m[2] ?? ""
-      if (value && looksNonSecret(value)) continue
+      const rawValue = String(m[2] ?? m[3] ?? m[4] ?? "")
+      const value = cleanSecretValue(rawValue)
       if (value) {
         const valueStart = m.index + full.lastIndexOf(value)
         spans.push({ start: valueStart, end: valueStart + value.length })
-      } else {
-        spans.push({ start: m.index, end: m.index + full.length })
       }
     }
   }
@@ -255,8 +360,9 @@ function detectSecretSpans(text: string): Array<{start:number;end:number;envKey?
     while ((m = regex.exec(t)) !== null) {
       const full = m[0]
       if (!isCredentialName(String(m[1] ?? ""))) continue
-      const value = m[2] ?? m[3] ?? m[4] ?? ""
-      if (!value || looksNonSecret(value)) continue
+      const rawValue = String(m[2] ?? m[3] ?? m[4] ?? "")
+      const value = cleanSecretValue(rawValue)
+      if (!value) continue
       const valueStart = m.index + full.lastIndexOf(value)
       spans.push({ start: valueStart, end: valueStart + value.length,
                    envKey: String(m[1] ?? "") })
@@ -270,7 +376,10 @@ function detectSecretSpans(text: string): Array<{start:number;end:number;envKey?
       const pwStart = m.index + full.indexOf(":") + 1
       const pwEnd = full.indexOf("@")
       if (pwEnd > pwStart) {
-        spans.push({ start: pwStart, end: m.index + pwEnd })
+        const password = full.slice(full.indexOf(":") + 1, pwEnd)
+        if (!EXEMPT_VALUES.test(password)) {
+          spans.push({ start: pwStart, end: m.index + pwEnd })
+        }
       }
     }
   }
@@ -281,7 +390,8 @@ function resolveSecret(placeholder: string, sessionID: string): string | null {
   if (!placeholder || typeof placeholder !== "string") return null
   const match = placeholder.match(PLACEHOLDER_REGEX)
   if (!match) return null
-  const vault = getVault(sessionID)
+  const vault = SECRET_VAULTS.get(sessionID)
+  if (!vault) return null
   const id = placeholder.slice(2, -2).replace(/^hb:/, "")
   return vault.byId.get(id) || null
 }
@@ -328,7 +438,7 @@ function derivedSecretForms(value: string): string[] {
   } catch { /* Buffer unavailable */ }
   try { out.push(encodeURIComponent(value)) } catch { /* malformed */ }
   try { out.push(JSON.stringify(value).slice(1, -1)) } catch { /* malformed */ }
-  return [...new Set(out)].filter(f => f && f !== value && f.length >= 8)
+  return [...new Set(out)].filter(f => f && f !== value && f.length >= MIN_SECRET_VALUE_LEN)
 }
 
 function redactText(text: string, sessionID: string): string {
@@ -343,26 +453,30 @@ function redactText(text: string, sessionID: string): string {
     }
     return true
   })
-  const vault = getVault(sessionID)
+  // Empty vaults from ordinary output must not consume one of the 64 slots;
+  // create/refresh only when a span actually needs a placeholder.
+  let vault = SECRET_VAULTS.get(sessionID)
   // Apply descending by start so earlier replacements don't corrupt later span indices
   const sortedFiltered = [...filtered].sort((a, b) => b.start - a.start)
   for (const span of sortedFiltered) {
     const value = t.slice(span.start, span.end)
     if (EXEMPT_VALUES.test(value)) continue
+    const v = getVault(sessionID)
+    vault = v
     let placeholder: string
-    if (vault.byValue.has(value)) {
-      placeholder = vault.byValue.get(value)!
+    if (v.byValue.has(value)) {
+      placeholder = v.byValue.get(value)!
       const id = placeholder.slice(2, -2).replace(/^hb:/, "")
-      if (span.envKey && !vault.envKeyById.has(id)) vault.envKeyById.set(id, span.envKey)
+      if (span.envKey && !v.envKeyById.has(id)) v.envKeyById.set(id, span.envKey)
     } else {
-      const id = `${vault.salt}-${vault.next}`
-      vault.next++
+      const id = `${v.salt}-${v.next}`
+      v.next++
       placeholder = `[[hb:${id}]]`
-      vault.byId.set(id, value)
-      vault.byValue.set(value, placeholder)
-      if (span.envKey) vault.envKeyById.set(id, span.envKey)
+      v.byId.set(id, value)
+      v.byValue.set(value, placeholder)
+      if (span.envKey) v.envKeyById.set(id, span.envKey)
       for (const derived of derivedSecretForms(value)) {
-        if (!vault.byValue.has(derived)) vault.byValue.set(derived, placeholder)
+        if (!v.byValue.has(derived)) v.byValue.set(derived, placeholder)
       }
     }
     const before = t.slice(0, span.start)
@@ -372,14 +486,22 @@ function redactText(text: string, sessionID: string): string {
   // Literal pass for values that arrive in a derived form (base64, urlencoded,
   // JSON-escaped) rather than as a detectable token. Longest first so a shorter
   // value can never eat part of a longer one.
-  try {
-    const entries = [...vault.byValue.entries()]
-      .filter(([raw]) => raw && raw.length >= 8)
-      .sort((a, b) => b[0].length - a[0].length)
-    for (const [raw, placeholder] of entries) {
-      if (t.includes(raw)) t = t.split(raw).join(placeholder)
-    }
-  } catch { /* redaction of derived forms is best-effort */ }
+  if (vault) {
+    try {
+      const entries = [...vault.byValue.entries()]
+        .filter(([raw]) => raw && raw.length >= MIN_SECRET_VALUE_LEN)
+        .sort((a, b) => b[0].length - a[0].length)
+      for (const [raw, placeholder] of entries) {
+        if (t.includes(raw)) {
+          t = t.split(raw).join(placeholder)
+          // Using an existing vault through its derived forms still counts as
+          // activity for LRU eviction.
+          SECRET_VAULTS.delete(sessionID)
+          SECRET_VAULTS.set(sessionID, vault)
+        }
+      }
+    } catch { /* redaction of derived forms is best-effort */ }
+  }
   return t
 }
 
@@ -400,36 +522,210 @@ function substituteRef(argv: string[], ref: string, value: string): string[] {
   return argv.map(arg => arg.replaceAll(ref, value))
 }
 
+/** Quote one curl config value. Control characters are already denied by
+ * prepareSecretExec; escape backslashes/quotes so a secret can never break out
+ * of the value and become a new option. */
+function curlConfigValue(value: string): string {
+  const v = String(value ?? "")
+  if (/[\0\r\n]/.test(v)) throw new Error("control characters are not allowed")
+  return `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+}
+
 /**
- * Bun.spawn with a stripped environment, no shell, stdin closed, 64 KiB caps
- * and a hard kill. Returns {code, stdout, stderr, truncated}.
+ * B6: turn an already-policy-approved curl argv into `curl -K -` config text.
+ * The secret value lives only in this stdin string, never in the child argv
+ * (`/proc/<pid>/cmdline`). URL entries are emitted last, as curl expects the
+ * request target after its options.
  */
-async function runSecret(cmd: string[], budgetMs: number): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean }> {
+export function curlConfigFromArgv(argv: string[]): string {
+  if (!Array.isArray(argv) || !argv.length || argv[0] !== "curl") {
+    throw new Error("curl argv required")
+  }
+  const flagMap: Record<string, string> = {
+    "-s": "silent", "--silent": "silent",
+    "-S": "show-error", "--show-error": "show-error",
+    "-f": "fail", "--fail": "fail", "--fail-with-body": "fail-with-body",
+    "-i": "include", "--include": "include",
+    "-I": "head", "--head": "head",
+    "-G": "get", "--get": "get",
+    "-g": "globoff", "--globoff": "globoff",
+    "--compressed": "compressed", "--http1.1": "http1.1", "--http2": "http2",
+  }
+  const valueMap: Record<string, string> = {
+    "-X": "request", "--request": "request",
+    "-H": "header", "--header": "header",
+    "-d": "data", "--data": "data",
+    "--data-binary": "data-binary",
+    "--data-raw": "data-raw",
+    "-u": "user", "--user": "user",
+    "--oauth2-bearer": "oauth2-bearer",
+    "-A": "user-agent", "--user-agent": "user-agent",
+    "--url": "url",
+  }
+  const lines: string[] = []
+  const urls: string[] = []
+  const addValue = (canonical: string, value: string) => {
+    if (canonical === "url") urls.push(value)
+    else lines.push(`${canonical} = ${curlConfigValue(value)}`)
+  }
+  let i = 1
+  let endOpts = false
+  while (i < argv.length) {
+    const arg = String(argv[i] ?? "")
+    if (endOpts) {
+      urls.push(arg)
+      i += 1
+      continue
+    }
+    if (arg === "--") {
+      endOpts = true
+      i += 1
+      continue
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=")
+      const name = eq >= 0 ? arg.slice(0, eq) : arg
+      const inline = eq >= 0 ? arg.slice(eq + 1) : ""
+      const flag = flagMap[name]
+      if (flag) {
+        if (eq >= 0) throw new Error(`${name} takes no value`)
+        lines.push(flag)
+        i += 1
+        continue
+      }
+      const canonical = valueMap[name]
+      if (!canonical) throw new Error("unsupported curl option")
+      let value = inline
+      if (eq >= 0) {
+        i += 1
+      } else {
+        if (i + 1 >= argv.length) throw new Error(`${name} needs a value`)
+        value = String(argv[i + 1] ?? "")
+        i += 2
+      }
+      addValue(canonical, value)
+      continue
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      const cluster = arg.slice(1)
+      let j = 0
+      let consumed = false
+      while (j < cluster.length) {
+        const short = `-${cluster[j]}`
+        const flag = flagMap[short]
+        if (flag) {
+          lines.push(flag)
+          j += 1
+          continue
+        }
+        const canonical = valueMap[short]
+        if (!canonical) throw new Error("unsupported curl option")
+        const rest = cluster.slice(j + 1)
+        let value = rest
+        if (rest) {
+          i += 1
+        } else {
+          if (i + 1 >= argv.length) throw new Error(`${short} needs a value`)
+          value = String(argv[i + 1] ?? "")
+          i += 2
+        }
+        addValue(canonical, value)
+        consumed = true
+        break
+      }
+      if (!consumed) i += 1
+      continue
+    }
+    urls.push(arg)
+    i += 1
+  }
+  for (const url of urls) lines.push(`url = ${curlConfigValue(url)}`)
+  return `${lines.join("\n")}\n`
+}
+
+/**
+ * Read a child pipe with a hard byte cap; on overflow kill the child and
+ * cancel the stream. Never buffers more than CHILD_OUTPUT_CAP bytes.
+ */
+async function readPipeCapped(
+  stream: any,
+  onOverflow: () => void,
+): Promise<{ text: string; truncated: boolean }> {
+  if (!stream) return { text: "", truncated: false }
+  const reader = typeof stream.getReader === "function" ? stream.getReader() : null
+  if (!reader) return { text: "", truncated: false }
+  const decoder = new TextDecoder()
+  let text = ""
+  let bytes = 0
+  let truncated = false
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || !value.byteLength) continue
+      const remaining = CHILD_OUTPUT_CAP - bytes
+      if (value.byteLength > remaining) {
+        if (remaining > 0) {
+          text += decoder.decode(value.subarray(0, remaining), { stream: true })
+          bytes += remaining
+        }
+        truncated = true
+        onOverflow()
+        try { await reader.cancel() } catch { /* already closed */ }
+        break
+      }
+      bytes += value.byteLength
+      text += decoder.decode(value, { stream: true })
+    }
+    if (!truncated) text += decoder.decode()
+  } catch {
+    truncated = true
+  } finally {
+    try { reader.releaseLock() } catch { /* already released */ }
+  }
+  return { text: text.slice(0, CHILD_OUTPUT_CAP), truncated }
+}
+
+/**
+ * Bun.spawn with a stripped environment, no shell, trusted cwd, bounded
+ * piped output, optional stdin feed and a hard kill timer.
+ */
+async function runSecret(cmd: string[], budgetMs: number, feed?: string): Promise<{ code: number; stdout: string; stderr: string; truncated: boolean }> {
   const bun = (globalThis as any)?.Bun
   if (!bun?.spawn) {
     return { code: -1, stdout: "", stderr: "Bun.spawn unavailable", truncated: false }
   }
   const proc = bun.spawn(cmd, {
-    stdin: "ignore",
+    stdin: feed === undefined ? "ignore" : "pipe",
     stdout: "pipe",
     stderr: "pipe",
     cwd: "/",
     env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent", LANG: "C" },
   })
-  const timer = setTimeout(() => {
+  const kill = () => {
     try { proc.kill(9) } catch { /* already gone */ }
-  }, Math.max(1, budgetMs))
+  }
+  const timer = setTimeout(kill, Math.max(1, budgetMs))
   try {
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+    const feedDone = feed === undefined ? Promise.resolve() : (async () => {
+      try {
+        proc.stdin.write(feed)
+        await proc.stdin.end()
+      } catch {
+        /* the child closed stdin early */
+      }
+    })()
+    const [outRes, errRes, code] = await Promise.all([
+      readPipeCapped(proc.stdout, kill),
+      readPipeCapped(proc.stderr, kill),
       proc.exited,
+      feedDone,
     ])
     return {
       code: Number(code) || 0,
-      stdout: String(stdout ?? "").slice(0, 65536),
-      stderr: String(stderr ?? "").slice(0, 65536),
-      truncated: String(stdout ?? "").length > 65536 || String(stderr ?? "").length > 65536,
+      stdout: outRes.text,
+      stderr: errRes.text,
+      truncated: outRes.truncated || errRes.truncated,
     }
   } finally {
     clearTimeout(timer)
@@ -473,7 +769,7 @@ async function prepareSecretExec(input: Rec, sessionID: string): Promise<
 async function secretPolicy(payload: Rec, directory: string): Promise<Rec> {
   try {
     const out = await runBudget([
-      "python3", "-m", "harness", "--root", directory,
+      "python3", "-P", "-m", "harness", "--root", directory,
       "secret", "check", JSON.stringify(payload), "--json",
     ], 10000)
     const parsed = JSON.parse(String(out.text ?? "").trim())
@@ -487,7 +783,8 @@ function redactTextSafe(text: string, sessionID: string): string {
   try {
     return redactText(text, sessionID)
   } catch {
-    return String(text ?? "")
+    // Fail closed: if redaction itself throws, never hand back raw text.
+    return "[redacted]"
   }
 }
 
@@ -531,22 +828,26 @@ async function run(cmd: string[], env?: Record<string, string>,
                    budgetMs = 30000): Promise<{ ok: boolean; text: string; err: string }> {
   try {
     const proc = Bun.spawn(cmd, {
+      // Trusted cwd only: project directories must be passed via `--root`,
+      // never on Python's sys.path (a repo `harness/` package would run).
+      cwd: "/",
       stdout: "pipe",
       // stderr is a separate field, never merged into `text`: callers parse
       // JSON from stdout, while `manage` needs the CLI's reason on failure.
       stderr: "pipe",
       ...(env ? { env: { ...process.env, ...env } } : {}),
     })
-    const timer = setTimeout(() => {
+    const kill = () => {
       try { proc.kill(9) } catch { /* already gone */ }
-    }, Math.max(1, budgetMs))
+    }
+    const timer = setTimeout(kill, Math.max(1, budgetMs))
     try {
-      const [out, err, code] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
+      const [outRes, errRes, code] = await Promise.all([
+        readPipeCapped(proc.stdout, kill),
+        readPipeCapped(proc.stderr, kill),
         proc.exited,
       ])
-      return { ok: code === 0, text: out ?? "", err: err ?? "" }
+      return { ok: code === 0, text: outRes.text, err: errRes.text }
     } finally {
       clearTimeout(timer)
     }
@@ -563,25 +864,31 @@ async function run(cmd: string[], env?: Record<string, string>,
 async function runBudget(cmd: string[], budgetMs: number, feed?: string,
                          env?: Record<string, string>): Promise<{ ok: boolean; text: string }> {
   const proc = Bun.spawn(cmd, {
+    cwd: "/",
     stdout: "pipe",
     stderr: "ignore",
     ...(feed === undefined ? {} : { stdin: "pipe" }),
     ...(env ? { env: { ...process.env, ...env } } : {}),
   })
-  if (feed !== undefined) {
+  const kill = () => {
+    try { proc.kill(9) } catch { /* already gone */ }
+  }
+  const timer = setTimeout(kill, budgetMs)
+  const feedDone = feed === undefined ? Promise.resolve() : (async () => {
     try {
       proc.stdin.write(feed)
       await proc.stdin.end()
     } catch {
       /* the child closed stdin early; its exit code still tells the story */
     }
-  }
-  const timer = setTimeout(() => {
-    try { proc.kill(9) } catch {}
-  }, budgetMs)
+  })()
   try {
-    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
-    return { ok: code === 0, text: out ?? "" }
+    const [outRes, code] = await Promise.all([
+      readPipeCapped(proc.stdout, kill),
+      proc.exited,
+      feedDone,
+    ])
+    return { ok: code === 0, text: outRes.text }
   } catch {
     return { ok: false, text: "" }
   } finally {
@@ -681,7 +988,7 @@ async function skillRoots(projectDir?: string): Promise<string[]> {
     roots.push(`${projectDir}/.opencode/skills`)
   }
   const py = await run([
-    "python3", "-c",
+    "python3", "-P", "-c",
     "import harness,os; print(os.path.join(os.path.dirname(harness.__file__),'data','skills'))",
   ])
   if (py.ok && py.text.trim()) roots.push(py.text.trim())
@@ -714,6 +1021,26 @@ export function skillTargetPath(base: string, subpath: string): string {
     parts.push(part)
   }
   return parts.length ? `${root}/${parts.join("/")}` : ""
+}
+
+/**
+ * Resolve a skill-relative target through symlinks and require it to stay
+ * inside the resolved skill base (B5; parity with skills.view() in
+ * harness/skills.py). Returns the real path, or "" on any escape/error.
+ */
+export async function skillRealTarget(base: string, target: string): Promise<string> {
+  try {
+    const fs = await import("node:fs/promises")
+    const path = await import("node:path")
+    const realBase = await fs.realpath(base)
+    const realTarget = await fs.realpath(target)
+    if (realTarget === realBase) return realTarget
+    const rel = path.relative(realBase, realTarget)
+    if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return ""
+    return realTarget
+  } catch {
+    return ""
+  }
 }
 
 /**
@@ -896,7 +1223,7 @@ const AUTOSYNC_STATE = { sessions: new Set<string>(), lastNoSession: 0 }
 function kickAutosync(directory: string, sessionID: string): void {
   try {
     if (!autosyncGate(sessionID || undefined, AUTOSYNC_STATE, Date.now(), AUTOSYNC_TTL_MS)) return
-    const base = ["python3", "-m", "harness", "--root", directory]
+    const base = ["python3", "-P", "-m", "harness", "--root", directory]
     void runBudget([...base, "models", "sync", "--auto"], 60000)
       .then(() => runBudget([...base, "usage", "ingest", "--quiet"], 60000))
       .catch(() => {})
@@ -924,7 +1251,17 @@ function kickAutosync(directory: string, sessionID: string): void {
 const STALE_GATE_MARK = "[harness] installed plugin is stale"
 /** sessionIDs already told; a session must not get the line twice. */
 const installGateSeen = new Set<string>()
-let installGateCheck: Promise<string> | null = null
+interface InstallGateEntry {
+  at: number
+  ok: boolean
+  promise: Promise<string>
+}
+/** Per-project verdict cache: a process may run setup for several directories,
+ * so one global promise would reuse the first project's verdict everywhere. */
+const installGateChecks = new Map<string, InstallGateEntry>()
+/** Valid answers stay cached briefly; empty/error answers retry much sooner. */
+const INSTALL_GATE_TTL_MS = 60_000
+const INSTALL_GATE_RETRY_MS = 5_000
 
 /** Format a `plugin status --json` payload as the one gate line. */
 function staleInstallLine(status: Rec): string {
@@ -936,26 +1273,44 @@ function staleInstallLine(status: Rec): string {
 }
 
 /**
- * Check once per process: the plugin opencode loaded is the installed copy,
- * so its bytes cannot change mid-process; a stale install only clears on a
- * restart anyway. Never throws, never runs per turn.
+ * Check once per directory (with a TTL): the plugin opencode loaded is the
+ * installed copy, so its bytes cannot change mid-process; a stale install only
+ * clears on a restart anyway. Empty/error answers are not cached permanently,
+ * so a transient python failure retries. Never throws, never runs per turn.
  */
 function installGateLine(directory: string): Promise<string> {
-  if (!installGateCheck) {
-    installGateCheck = (async () => {
-      try {
-        // `plugin status` exits non-zero when stale, so judge the stdout, not res.ok.
-        const res = await run(["python3", "-m", "harness", "--root", directory,
-                               "plugin", "status", "--json"], undefined, 5000)
-        const text = res.text.trim()
-        if (!text) return ""
-        return staleInstallLine(JSON.parse(text))
-      } catch {
+  const key = String(directory ?? "")
+  const now = Date.now()
+  const hit = installGateChecks.get(key)
+  if (hit && now - hit.at < (hit.ok ? INSTALL_GATE_TTL_MS : INSTALL_GATE_RETRY_MS)) {
+    return hit.promise
+  }
+  const entry: InstallGateEntry = { at: now, ok: false, promise: Promise.resolve("") }
+  entry.promise = (async () => {
+    try {
+      // `plugin status` exits non-zero when stale, so judge the stdout, not res.ok.
+      const res = await run(["python3", "-P", "-m", "harness", "--root", directory,
+                             "plugin", "status", "--json"], undefined, 5000)
+      const text = res.text.trim()
+      if (!text) {
+        entry.ok = false
         return ""
       }
-    })()
+      const line = staleInstallLine(JSON.parse(text))
+      entry.ok = true
+      return line
+    } catch {
+      entry.ok = false
+      return ""
+    }
+  })()
+  installGateChecks.delete(key)
+  installGateChecks.set(key, entry)
+  if (installGateChecks.size > 50) {
+    const oldest = installGateChecks.keys().next().value
+    if (oldest !== undefined && oldest !== key) installGateChecks.delete(oldest)
   }
-  return installGateCheck
+  return entry.promise
 }
 
 const NUDGE_MARK = "Harness skills"
@@ -1093,13 +1448,26 @@ async function readSkill(skill: Rec, subpath?: string): Promise<string> {
     const base = dirname(skillPath)
     const target = skillTargetPath(base, subpath)
     if (!target) return `cannot read ${subpath}: path escapes the ${label} skill directory`
-    const text = await readFile(target)
+    // A missing lexical target (including a virtual builtin path) is simply
+    // "not found"; an existing target must still resolve inside the real base
+    // after symlinks (B5). Never fall back to reading the unresolved target.
+    if (!(await Bun.file(target).exists())) {
+      return `not found: ${subpath} (the ${label} skill has no such file under ${base})`
+    }
+    const real = await skillRealTarget(base, target)
+    if (!real) return `cannot read ${subpath}: path escapes the ${label} skill directory`
+    const text = await readFile(real)
     if (text !== null) return text
     return `not found: ${subpath} (the ${label} skill has no such file under ${base})`
   }
 
-  const text = await readFile(skillPath)
-  if (text !== null) return text
+  if (skillPath && (await Bun.file(skillPath).exists())) {
+    const { dirname } = await import("node:path")
+    const real = await skillRealTarget(dirname(skillPath), skillPath)
+    if (!real) return `skill body unavailable for ${label} (path escapes the ${label} skill directory)`
+    const text = await readFile(real)
+    if (text !== null) return text
+  }
   if (inline) return inline.slice(0, MAX_SKILL_CHARS)
   return `skill body unavailable for ${label} (no readable path: ${skillPath || "none"})`
 }
@@ -1114,25 +1482,48 @@ function stateDb(projectDir: string): string {
   return `${projectDir}/.opencode/harness/sessions.db`
 }
 
+// Unique temp names per write (pid + counter) and a per-target promise queue:
+// concurrent skill_view/risk/compaction updates in this process serialize their
+// read-merge-write instead of racing on one shared `.tmp` filename. Cross-
+// process writers are still last-writer-wins (no interprocess lock); unique tmp
+// names at least prevent torn JSON.
+const UI_STATE_QUEUE = new Map<string, Promise<void>>()
+let uiStateTmpSeq = 0
+
 async function writeUiState(projectDir: string, update: Rec): Promise<void> {
+  let target = ""
   try {
-    const fs = await import("node:fs/promises")
     const pathMod = await import("node:path")
-    const dir = pathMod.join(projectDir, ".opencode", "harness")
-    const target = pathMod.join(dir, "ui-state.json")
-    let current: Rec = {}
-    try {
-      current = JSON.parse(await fs.readFile(target, "utf8"))
-    } catch {
-      current = {}
-    }
-    const next = { ...current, ...update }
-    const tmp = `${target}.tmp`
-    await fs.mkdir(dir, { recursive: true })
-    await fs.writeFile(tmp, JSON.stringify(next, null, 2))
-    await fs.rename(tmp, target)
+    target = pathMod.join(projectDir, ".opencode", "harness", "ui-state.json")
   } catch {
-    /* the panel must survive any UI-state write failure */
+    return
+  }
+  const prev = UI_STATE_QUEUE.get(target) ?? Promise.resolve()
+  const run = prev.catch(() => {}).then(async () => {
+    try {
+      const fs = await import("node:fs/promises")
+      const pathMod = await import("node:path")
+      const dir = pathMod.dirname(target)
+      let current: Rec = {}
+      try {
+        current = JSON.parse(await fs.readFile(target, "utf8"))
+      } catch {
+        current = {}
+      }
+      const next = { ...current, ...update }
+      const tmp = `${target}.${process.pid}.${++uiStateTmpSeq}.tmp`
+      await fs.mkdir(dir, { recursive: true })
+      await fs.writeFile(tmp, JSON.stringify(next, null, 2))
+      await fs.rename(tmp, target)
+    } catch {
+      /* the panel must survive any UI-state write failure */
+    }
+  })
+  UI_STATE_QUEUE.set(target, run)
+  try {
+    await run
+  } finally {
+    if (UI_STATE_QUEUE.get(target) === run) UI_STATE_QUEUE.delete(target)
   }
 }
 
@@ -1277,8 +1668,15 @@ async function todoDb(projectDir: string, create = false): Promise<any> {
     if (!Database) return null
     if (!create && !(await Bun.file(dbPath).exists())) return null
     if (create) {
-      const { mkdirSync } = await import("node:fs")
-      mkdirSync(`${projectDir}/.opencode/harness`, { recursive: true })
+      const { mkdirSync, chmodSync, openSync, closeSync } = await import("node:fs")
+      const dir = `${projectDir}/.opencode/harness`
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      try { chmodSync(dir, 0o700) } catch { /* best-effort on an existing dir */ }
+      try {
+        const fd = openSync(dbPath, "a", 0o600)
+        closeSync(fd)
+        chmodSync(dbPath, 0o600)
+      } catch { /* best-effort before SQLite opens it */ }
     }
     const db = new Database(dbPath)
     db.run("PRAGMA busy_timeout=3000")
@@ -1286,6 +1684,10 @@ async function todoDb(projectDir: string, create = false): Promise<any> {
       db.run(
         "CREATE TABLE IF NOT EXISTS todos(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, text TEXT, status TEXT, ts INTEGER)",
       )
+      const { chmodSync } = await import("node:fs")
+      for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { chmodSync(file, 0o600) } catch { /* sidecar not created */ }
+      }
     }
     return db
   } catch {
@@ -1525,12 +1927,17 @@ async function mirrorOpencodeTodos(sessionID: string, rows: Rec[]): Promise<void
   }
 }
 
-/** Replace the session's list (the tool's whole contract) and answer with it. */
-async function writeTodos(projectDir: string, sessionID: string, todos: any): Promise<Rec[]> {
+/** Replace the session's list (the tool's whole contract) and answer with it.
+ * Returns null on any DB failure so `todowrite` can report failure instead of
+ * a deceptive "0 todos" success; DELETE + INSERTs are one transaction so a
+ * failed insert rolls back to the previous list. */
+async function writeTodos(projectDir: string, sessionID: string, todos: any): Promise<Rec[] | null> {
   const db = await todoDb(projectDir, true)
-  if (!db) return []
+  if (!db) return null
+  let rows: Rec[] = []
+  let committed = false
   try {
-    const rows = (Array.isArray(todos) ? todos : [])
+    rows = (Array.isArray(todos) ? todos : [])
       .map((t: Rec) => ({
         text: String(t?.content ?? "").replace(/\s+/g, " ").trim().slice(0, 500),
         status: String(t?.status ?? "pending"),
@@ -1542,18 +1949,37 @@ async function writeTodos(projectDir: string, sessionID: string, todos: any): Pr
       }))
       .filter((t: Rec) => t.text)
     const now = Date.now()
+    db.run("BEGIN IMMEDIATE")
     db.run("DELETE FROM todos WHERE session = ?", sessionID)
     rows.forEach((t: Rec, i: number) =>
       db.run("INSERT INTO todos(session, text, status, ts) VALUES(?,?,?,?)", sessionID, t.text, t.status, now + i),
     )
-    // best-effort: local write is the contract; the foreign mirror never fails it
-    await mirrorOpencodeTodos(sessionID, rows)
-    return rows
-  } catch {
-    return []
+    db.run("COMMIT")
+    committed = true
+  } catch (e) {
+    if (!committed) {
+      try {
+        db.run("ROLLBACK")
+      } catch {
+        /* transaction may not have started or already rolled back */
+      }
+    }
+    console.error(`[harness] todo write failed: ${short(e)}`)
+    return null
   } finally {
-    db.close()
+    try {
+      db.close()
+    } catch {
+      /* already closed */
+    }
   }
+  // best-effort: local write is the contract; the foreign mirror never fails it
+  try {
+    await mirrorOpencodeTodos(sessionID, rows)
+  } catch {
+    /* mirror is best-effort */
+  }
+  return rows
 }
 
 /** Words long enough to be worth matching; falls back to the phrase itself. */
@@ -1717,7 +2143,9 @@ async function lessonFacts(projectDir: string, ws: string[], limit = 5): Promise
     if (!entries.length) return []
     const q = ws.map((w) => w.toLowerCase()).filter(Boolean)
     const hits = q.length ? entries.filter((line) => q.some((w) => line.toLowerCase().includes(w))) : []
-    return (hits.length ? hits : entries).slice(-limit).map((line) => `lesson: ${line}`)
+    // A non-empty query that matched nothing must answer nothing — falling
+    // back to the newest entries would present unrelated lessons as recall.
+    return (q.length ? hits : entries).slice(-limit).map((line) => `lesson: ${line}`)
   } catch {
     return []
   }
@@ -1846,13 +2274,17 @@ const MEM_FRAGMENT_TAIL = ["…", "..."]
  * saying "fixed …" or "verified …" is not a lesson). Anything shorter than 4
  * chars (e.g. the "fix" bucket) is generic too — see memPromotable. */
 const MEM_GENERIC_LESSONS = ["outcome", "lesson", "note", "todo", "fixed", "verified", "added"]
-/** Same credential shapes as SECRET_RES in harness/memory.py. */
+/** Same credential shapes as SECRET_RES in harness/memory.py. The generic
+ * `name = value` rule is separate so it can skip placeholder RHS values. */
 const MEM_SECRETS = [
   /\b(sk|xoxb|ghp|gho|aiza|AKIA)[-_A-Za-z0-9]{12,}/,
-  /\b(api[_-]?key|password|passwd|secret|token)\b\s*[:=]\s*\S{8,}/i,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/,
 ]
+const MEM_GENERIC_SECRET = /\b(api[_-]?key|password|passwd|secret|token)\b\s*[:=]\s*(\S{8,})/gi
+/** A RHS that READS a credential is not itself a credential. Mirrors
+ * `_PLACEHOLDER_VALUE` in harness/memory.py (A11). */
+const MEM_PLACEHOLDER_VALUE = /^(?:process\.env|os\.(?:environ|getenv)|env(?:iron)?\[|\$\{?[A-Za-z_]|<[^<>]{1,}>|your[_-]|xxx+|\*{3,}|\.{3,}|redacted|changeme|placeholder|example|\[\[hb:[a-f0-9]{8}-\d+\]\])/i
 
 /** message→text parse cache: one context fire walks the same history objects
  * twice (assistant texts, then the history tail) — parse each object once.
@@ -1876,8 +2308,15 @@ function memNormalize(text: unknown): string {
 }
 
 function memSecret(text: string): boolean {
-  const stripped = String(text ?? "").replace(/\[\[hb:[a-f0-9]{8}-\d+\]\]/g, "")
-  return MEM_SECRETS.some((r) => r.test(stripped))
+  const t = String(text ?? "")
+  if (MEM_SECRETS.some((r) => r.test(t))) return true
+  const re = new RegExp(MEM_GENERIC_SECRET.source, MEM_GENERIC_SECRET.flags)
+  let m: RegExpExecArray | null
+  while ((m = re.exec(t)) !== null) {
+    const value = String(m[2] ?? "")
+    if (!MEM_PLACEHOLDER_VALUE.test(value)) return true
+  }
+  return false
 }
 
 /** The durable lines of one assistant message (mirrors important_lines()). */
@@ -1961,18 +2400,6 @@ function memMessageText(m: Rec): string {
     /* malformed message */
     return ""
   }
-}
-
-function memAssistantTexts(messages: any): string[] {
-  if (!Array.isArray(messages)) return []
-  const out: string[] = []
-  for (const m of messages) {
-    const role = String(m?.role ?? m?.info?.role ?? "")
-    if (role !== "assistant") continue
-    const t = memMessageText(m)
-    if (t && memNormalize(t)) out.push(t)
-  }
-  return out
 }
 
 /**
@@ -2061,9 +2488,7 @@ async function pluginGate(directory: string): Promise<{ active: boolean; why: st
     let code = ""
     try {
       if (!(await Bun.file(file).exists())) continue
-      code = (await Bun.file(file).text())
-        .replace(/\/\*[\s\S]*?\*\//g, "")
-        .replace(/(^|\s)\/\/.*$/gm, "$1")
+      code = stripJsonc(await Bun.file(file).text())
     } catch {
       continue
     }
@@ -2093,9 +2518,7 @@ async function readMemoryConfig(projectDir: string): Promise<MemorySettings> {
     } catch {
       continue
     }
-    const code = raw
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/(^|\s)\/\/.*$/gm, "$1")
+    const code = stripJsonc(raw)
     const mem = code.match(/"memory"\s*:\s*\{([^}]*)\}/)?.[1] ?? ""
     // Nearest file wins (later candidates override), mirroring _deep_merge.
     if (/"enabled"\s*:\s*false/.test(mem)) enabled = false
@@ -2137,11 +2560,62 @@ async function memDb(projectDir: string): Promise<any> {
   try {
     const { Database } = await import("bun:sqlite").catch(() => ({}) as any)
     if (!Database) return null
-    const { mkdirSync } = await import("node:fs")
-    mkdirSync(`${projectDir}/.opencode/harness`, { recursive: true })
-    const db = new Database(stateDb(projectDir))
+    const { mkdirSync, chmodSync, openSync, closeSync } = await import("node:fs")
+    const dir = `${projectDir}/.opencode/harness`
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    try { chmodSync(dir, 0o700) } catch { /* best-effort on an existing dir */ }
+    const dbPath = stateDb(projectDir)
+    // Pre-create 0600 before SQLite opens it, so a fresh DB is never
+    // group/world-readable even briefly (same rule as store.py).
+    try {
+      const fd = openSync(dbPath, "a", 0o600)
+      closeSync(fd)
+    } catch { /* new Database will report an unusable path */ }
+    const secureDbFiles = () => {
+      for (const file of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+        try { chmodSync(file, 0o600) } catch { /* file not created yet */ }
+      }
+    }
+    secureDbFiles()
+    const db = new Database(dbPath)
     db.run("PRAGMA busy_timeout=3000")
     db.run("CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, source TEXT, ts INTEGER)")
+    // Same live FTS contract as store.py: triggers keep facts_fts in step with
+    // every insert/delete so recall's FTS queries see plugin-written facts.
+    try {
+      db.run("CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(text, tokenize='porter')")
+      db.run("CREATE TRIGGER IF NOT EXISTS facts_fts_ai AFTER INSERT ON facts BEGIN INSERT INTO facts_fts(rowid, text) VALUES (new.id, new.text); END")
+      db.run("CREATE TRIGGER IF NOT EXISTS facts_fts_ad AFTER DELETE ON facts BEGIN DELETE FROM facts_fts WHERE rowid = old.id; END")
+    } catch {
+      /* fts5 unavailable: facts table still works, recall degrades to LIKE */
+    }
+    // Normalized-unique facts (same migration as store._migrate): clear any
+    // pre-index duplicates keeping the oldest row, then enforce uniqueness so
+    // concurrent plugin/Python writers cannot both insert the same fact.
+    try {
+      db.run("DELETE FROM facts WHERE id NOT IN (SELECT MIN(id) FROM facts GROUP BY lower(text))")
+    } catch {
+      /* facts table drift */
+    }
+    try {
+      db.run("DELETE FROM facts_fts WHERE rowid NOT IN (SELECT id FROM facts)")
+    } catch {
+      /* facts_fts absent or empty */
+    }
+    try {
+      db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_norm ON facts(lower(text))")
+    } catch {
+      /* pre-existing duplicates on a locked DB: retry next open */
+    }
+    try {
+      const ftsN = Number((db.query("SELECT COUNT(*) AS n FROM facts_fts").get() as any)?.n ?? 0)
+      const factsN = Number((db.query("SELECT COUNT(*) AS n FROM facts").get() as any)?.n ?? 0)
+      if (ftsN < factsN) {
+        db.run("INSERT INTO facts_fts(rowid, text) SELECT id, text FROM facts f WHERE NOT EXISTS (SELECT 1 FROM facts_fts WHERE rowid = f.id)")
+      }
+    } catch {
+      /* backfill best-effort */
+    }
     db.run(
       "CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, role TEXT, content TEXT, ts INTEGER)",
     )
@@ -2173,6 +2647,7 @@ try {
     db.run(
       "CREATE TABLE IF NOT EXISTS skill_uses(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, name TEXT, ts INTEGER)",
     )
+    secureDbFiles()
     return db
   } catch {
     return null
@@ -2187,8 +2662,21 @@ function memSaveFact(db: any, text: string, source: string, maxFacts: number): n
     if (norm.length < 8 || memSecret(norm) || memSecret(String(text ?? ""))) return 0
     const dupe = db.query("SELECT 1 FROM facts WHERE lower(text)=lower(?) LIMIT 1").get(norm) as any
     if (dupe) return 0
-    db.run("INSERT INTO facts(text,source,ts) VALUES(?,?,?)", norm, source, Math.floor(Date.now() / 1000))
-    const id = Number(db.query("SELECT last_insert_rowid() AS id").get()?.id ?? 0)
+    // Conflict-safe insert: idx_facts_norm (store._migrate + memDb) is the
+    // real dedupe guard; OR IGNORE + changes() keep a lost race truthful (0).
+    const info = db.run(
+      "INSERT OR IGNORE INTO facts(text,source,ts) VALUES(?,?,?)",
+      norm,
+      source,
+      Math.floor(Date.now() / 1000),
+    )
+    const changes = Number(
+      info?.changes ?? (db.query("SELECT changes() AS n").get() as any)?.n ?? 0,
+    )
+    if (!changes) return 0
+    const id = Number(
+      info?.lastInsertRowid ?? (db.query("SELECT last_insert_rowid() AS id").get() as any)?.id ?? 0,
+    )
     if (maxFacts > 0) {
       const n = Number((db.query("SELECT COUNT(*) AS n FROM facts").get() as any)?.n ?? 0)
       if (n > maxFacts) {
@@ -2201,10 +2689,33 @@ function memSaveFact(db: any, text: string, source: string, maxFacts: number): n
   }
 }
 
-/** Texts of this session already captured (in-process cursor: the hook fires
- * once per generation, often with the same history twice). Survives nothing
- * by design — the DB dupe check is the cross-restart backstop. */
-const memSeen = new Map<string, Set<string>>()
+/** Per-session in-process dedupe + append cursor (the context hook fires once
+ * per generation, often with the same history twice). `count` + `lastHash`
+ * mirror captureHistory's epoch mark so only the unseen assistant tail is
+ * normalized; the LRU cap bounds session entries in a long-lived process.
+ * Survives nothing by design — the DB dupe check is the cross-restart backstop. */
+interface MemSeenState {
+  seen: Set<string>
+  count: number
+  lastHash: string
+}
+const memSeen = new Map<string, MemSeenState>()
+const MEM_SEEN_SESSIONS = 100
+function memSeenFor(sessionID: string): MemSeenState {
+  const existing = memSeen.get(sessionID)
+  if (existing) {
+    memSeen.delete(sessionID)
+    memSeen.set(sessionID, existing)
+    return existing
+  }
+  if (memSeen.size >= MEM_SEEN_SESSIONS) {
+    const oldest = memSeen.keys().next().value
+    if (oldest !== undefined) memSeen.delete(oldest)
+  }
+  const created: MemSeenState = { seen: new Set<string>(), count: 0, lastHash: "" }
+  memSeen.set(sessionID, created)
+  return created
+}
 
 // ---------------------------------------------------------------------------
 // History feed: the retired headless writer (add_message in store.py) stored
@@ -2291,7 +2802,12 @@ async function captureHistory(db: any, sessionID: string, messages: any): Promis
     for (let i = start; i < messages.length; i++) {
       const raw = memMessageText(messages[i] as Rec)
       if (!memNormalize(raw)) continue
-      const clipped = raw.slice(0, HIST_MAX_CONTENT)
+      // B7: never persist raw transcript text with secrets to sessions.db.
+      // Redact to session placeholders first; if anything credential-shaped
+      // still survives (redactor disabled or a shape it missed), suppress it.
+      let safe = redactTextSafe(raw, sessionID)
+      if (memSecret(safe) || detectSecretSpans(safe).length > 0) safe = "[redacted]"
+      const clipped = safe.slice(0, HIST_MAX_CONTENT)
       if (known.has(clipped)) continue
       known.add(clipped)
       try {
@@ -2303,7 +2819,7 @@ async function captureHistory(db: any, sessionID: string, messages: any): Promis
           now,
         )
         try {
-          db.run("INSERT INTO messages_fts(content,session) VALUES(?,?)", raw.slice(0, HIST_MAX_FTS), sessionID)
+          db.run("INSERT INTO messages_fts(content,session) VALUES(?,?)", safe.slice(0, HIST_MAX_FTS), sessionID)
         } catch {
           /* fts is best-effort; the row above is the record */
         }
@@ -2516,33 +3032,28 @@ async function captureMemory(projectDir: string, sessionID: string, agent: unkno
   if (/^(title|compaction)$/i.test(String(agent ?? ""))) return
   const cfg = await memoryConfig(projectDir)
   if (!cfg.enabled) return
-  const texts = memAssistantTexts(messages)
-  if (!texts.length) return
-  // Hashes, not raw texts: the old array held up to 200 full assistant
-  // messages and every firing compared each message against all of them with
-  // `includes`, i.e. megabytes of string comparison per generation.
-  let seen = memSeen.get(sessionID)
-  if (!seen) {
-    seen = new Set<string>()
-    memSeen.set(sessionID, seen)
+  // Cursor/hash parity with captureHistory: append-only histories only
+  // normalize the unseen tail; a rewritten transcript rebuilds from zero.
+  const state = memSeenFor(sessionID)
+  let start = 0
+  if (state.count > 0 && state.count <= messages.length) {
+    const prev = messages[state.count - 1] as Rec
+    if (histHash(memMessageText(prev)) === state.lastHash) start = state.count
   }
   const fresh: string[] = []
   const admitted: string[] = []
-  for (const t of texts) {
+  for (let i = start; i < messages.length; i++) {
+    const m = messages[i] as Rec
+    const role = String(m?.role ?? m?.info?.role ?? "")
+    if (role !== "assistant") continue
+    const t = memMessageText(m)
+    if (!t) continue
     const n = memNormalize(t)
     if (!n) continue
     const h = histHash(n)
-    if (seen.has(h) || admitted.includes(h)) continue
+    if (state.seen.has(h) || admitted.includes(h)) continue
     admitted.push(h)
     fresh.push(t)
-  }
-  for (const h of admitted) {
-    seen.add(h)
-    while (seen.size > MEM_SEEN_PER_SESSION) {
-      const oldest = seen.values().next().value
-      if (oldest === undefined) break
-      seen.delete(oldest)
-    }
   }
   const db = await memDb(projectDir)
   if (!db) return
@@ -2550,20 +3061,33 @@ async function captureMemory(projectDir: string, sessionID: string, agent: unkno
     // The history tail advances on every role (a user-only turn still grows
     // the transcript), so it runs before the fresh-assistant gate below.
     await captureHistory(db, sessionID, messages)
-    if (!fresh.length) return
-    let hasFacts = false
-    for (const t of fresh) {
-      for (const line of memImportantLines(t)) {
-        if (memSaveFact(db, line, "turn", cfg.maxFacts)) hasFacts = true
+    if (fresh.length) {
+      let hasFacts = false
+      for (const t of fresh) {
+        for (const line of memImportantLines(t)) {
+          if (memSaveFact(db, line, "turn", cfg.maxFacts)) hasFacts = true
+        }
+      }
+      const head = memHeadline(fresh[fresh.length - 1])
+      if (!memIsJunk(head, hasFacts)) {
+        memSaveFact(db, `progress [${sessionID.slice(0, 24)}]: ${head}`.slice(0, MEM_MAX_FACT_LEN), "progress", cfg.maxFacts)
+      }
+      // Same firing, same guards: one staged lesson excerpt per durable line
+      // (auto-promoted at 2 distinct excerpts).
+      await captureLessons(db, projectDir, fresh, cfg.capLines)
+    }
+    // Advance only after the DB work completed: a missing/failed DB retries
+    // the same tail next firing instead of losing it.
+    for (const h of admitted) {
+      state.seen.add(h)
+      while (state.seen.size > MEM_SEEN_PER_SESSION) {
+        const oldest = state.seen.values().next().value
+        if (oldest === undefined) break
+        state.seen.delete(oldest)
       }
     }
-    const head = memHeadline(fresh[fresh.length - 1])
-    if (!memIsJunk(head, hasFacts)) {
-      memSaveFact(db, `progress [${sessionID.slice(0, 24)}]: ${head}`.slice(0, MEM_MAX_FACT_LEN), "progress", cfg.maxFacts)
-    }
-    // Same firing, same guards: one staged lesson excerpt per durable line
-    // (auto-promoted at 2 distinct excerpts).
-    await captureLessons(db, projectDir, fresh, cfg.capLines)
+    state.count = messages.length
+    state.lastHash = histHash(memMessageText(messages[messages.length - 1] as Rec))
   } finally {
     try {
       db.close()
@@ -2843,19 +3367,21 @@ async function recordSkillUse(projectDir: string, sessionID: string, name: unkno
  * `stale` verdict string is never written — that stays `harness doctor`'s
  * computed rule (`budgets.worker_timeout_s` × 2). `updated` is kept so the
  * row keeps its stuck age for the panel; only queued/running rows ever match,
- * so a terminal row is never clobbered. A row tracking a background child is
- * excluded: `updated` is the launch time, not a heartbeat, so a long child
- * would be retired while it is still working — its detached wait owns the
- * terminal transition. Best-effort like the memory tables: a missing or busy
- * table costs nothing and never breaks tool execution.
+ * so a terminal row is never clobbered. A row tracking a background child
+ * gets twice the timeout before the restart-safe sweep retires it: the live
+ * detached wait owns the normal terminal transition, but a lost/hung child
+ * must not leave `running` forever. Best-effort like the memory tables: a
+ * missing or busy table costs nothing and never breaks tool execution.
  */
 function sweepStaleWorkers(db: any, timeoutS: number): void {
   try {
     const gap = Math.floor(Number(timeoutS) || WORKER_TIMEOUT_DEFAULT_S)
     if (gap <= 0) return
+    const now = Math.floor(Date.now() / 1000)
     db.run(
-      "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND (child IS NULL OR child='') AND updated < ?",
-      Math.floor(Date.now() / 1000) - gap,
+      "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND ((child IS NULL OR child='') AND updated < ? OR (child IS NOT NULL AND child <> '' AND updated < ?))",
+      now - gap,
+      now - gap * 2,
     )
   } catch {
     /* table missing or busy */
@@ -2965,8 +3491,9 @@ async function finishWorkerRow(projectDir: string, id: string, status: string, e
       const row = db.query("SELECT name, session FROM workers WHERE id=?").get(id) as any
       const wname = String(row?.name ?? event?.input?.description ?? "").replace(/\s+/g, " ").trim().slice(0, 80)
       const wsession = String(row?.session ?? event?.sessionID ?? id).slice(0, 24)
-      const noteStatus = status === "error" ? "blocked" : "done"
-      const note = `${noteStatus} [${wsession}]: worker ${wname || "subagent"} ${noteStatus === "done" ? "finished" : "errored"}`
+      const noteStatus = status === "done" ? "done" : "blocked"
+      const noteVerb = status === "timeout" ? "timed out" : status === "error" ? "errored" : "finished"
+      const note = `${noteStatus} [${wsession}]: worker ${wname || "subagent"} ${noteVerb}`
       if (note && !memSecret(note)) {
         const cfg = await memoryConfig(projectDir)
         if (cfg.enabled) memSaveFact(db, note, "progress", cfg.maxFacts)
@@ -3016,12 +3543,26 @@ async function workerFinished(ctx: Rec, projectDir: string, event: Rec): Promise
       }
       // Detached on purpose: awaiting here would turn the background subagent
       // call back into a foreground one and stall the parent's next step.
+      // Bound the wait: a lost/hung child must not leave the row `running`
+      // forever after the in-memory waiter is gone. On timeout the row flips
+      // to `timeout`, the terminal state the old pool writes.
       void (async () => {
         let status = "done"
+        let timer: ReturnType<typeof setTimeout> | null = null
         try {
-          await ctx.session.wait({ sessionID: child })
+          const timeoutS = (await memoryConfig(projectDir)).workerTimeoutS || WORKER_TIMEOUT_DEFAULT_S
+          const timeoutMs = Math.max(1, Math.floor(Number(timeoutS) || WORKER_TIMEOUT_DEFAULT_S)) * 1000
+          const outcome = await Promise.race([
+            Promise.resolve(ctx.session.wait({ sessionID: child })).then(() => "done"),
+            new Promise<string>((resolve) => {
+              timer = setTimeout(() => resolve("timeout"), timeoutMs)
+            }),
+          ])
+          status = outcome
         } catch {
           status = "error"
+        } finally {
+          if (timer !== null) clearTimeout(timer)
         }
         await finishWorkerRow(projectDir, id, status, event)
       })()
@@ -3058,6 +3599,83 @@ function redirectSystemTemp(event: Rec, tempRoot: string, log: (m: string) => vo
   if (rewritten === command) return
   input.command = rewritten
   log(`temp redirected: ${command.slice(0, 100)}`)
+}
+
+// B3 manage gate: every mutating action (and anything targeting the user's
+// global config) is confirm-gated; names/commands/urls are validated before a
+// subprocess is spawned so a model-facing string cannot smuggle argv flags.
+const MANAGE_ACTIONS: Record<string, string[]> = {
+  mcp: ["list", "add", "remove", "prune"],
+  plugin: ["status", "path", "install", "uninstall"],
+  agents: ["list", "status", "install", "uninstall"],
+  skills: ["list", "remove"],
+}
+const MANAGE_MUTATIONS: Record<string, string[]> = {
+  mcp: ["add", "remove", "prune"],
+  plugin: ["install", "uninstall"],
+  agents: ["install", "uninstall"],
+  skills: ["remove"],
+}
+// Actions whose CLI honors --dry-run without mutating. Other mutating actions
+// preview locally so `dry_run` can never fall through to a real write.
+const MANAGE_CLI_DRY_RUN: Record<string, string[]> = {
+  mcp: ["prune"],
+  skills: ["remove"],
+}
+const MANAGE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const MANAGE_CTRL_RE = /[\x00-\x1f\x7f]/
+
+function manageAreaAction(input: Rec): { area: string; action: string; name: string; command: string; url: string } {
+  return {
+    area: String(input?.area ?? "").trim().toLowerCase(),
+    action: String(input?.action ?? "").trim().toLowerCase(),
+    name: String(input?.name ?? "").trim(),
+    command: String(input?.command ?? "").trim(),
+    url: String(input?.url ?? "").trim(),
+  }
+}
+
+export function manageNeedsConfirm(input: Rec): boolean {
+  const { area, action } = manageAreaAction(input)
+  if (input?.global === true) return true
+  return (MANAGE_MUTATIONS[area] ?? []).includes(action)
+}
+
+function validManageUrl(url: string): boolean {
+  if (!url || url.startsWith("-") || MANAGE_CTRL_RE.test(url)) return false
+  try {
+    const parsed = new URL(url)
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") && Boolean(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+export function manageValidationError(input: Rec): string {
+  const { area, action, name, command, url } = manageAreaAction(input)
+  if (!MANAGE_ACTIONS[area]) {
+    return `manage: unknown area ${area || "(none)"} — use mcp|plugin|agents|skills`
+  }
+  if (!MANAGE_ACTIONS[area].includes(action)) {
+    return `manage: ${area} has no action ${action || "(none)"} — use ${MANAGE_ACTIONS[area].join("|")}`
+  }
+  if (name && (MANAGE_CTRL_RE.test(name) || name.startsWith("-") || !MANAGE_NAME_RE.test(name))) {
+    return `manage: invalid name ${JSON.stringify(name)}: use letters, digits, . _ - (max 64, no leading dash)`
+  }
+  const needsName = (area === "mcp" && (action === "add" || action === "remove")) ||
+    (area === "skills" && action === "remove")
+  if (needsName && !name) return `manage: ${area} ${action} needs a name`
+  if (area === "mcp" && action === "add") {
+    if (!command && !url) return "manage: mcp add needs `command` (local) or `url` (remote)"
+    if (command && url) return "manage: mcp add takes exactly one of `command` (local) or `url` (remote)"
+    if (command && (MANAGE_CTRL_RE.test(command) || command.startsWith("-"))) {
+      return "manage: mcp add command must not contain control characters or start with '-'"
+    }
+    if (url && !validManageUrl(url)) {
+      return `manage: invalid MCP url ${JSON.stringify(url)}: use http:// or https:// with no leading '-'`
+    }
+  }
+  return ""
 }
 
 const HarnessPlugin = {
@@ -3306,7 +3924,7 @@ const HarnessPlugin = {
           input: { type: "object", properties: {}, additionalProperties: false },
           options: direct,
           execute: async () => {
-            const args = ["python3", "-m", "harness", "--root", directory, "models", "status", "--json"]
+            const args = ["python3", "-P", "-m", "harness", "--root", directory, "models", "status", "--json"]
             const res = await run(args)
             const text = res.text.trim()
             if (!text) {
@@ -3338,7 +3956,7 @@ const HarnessPlugin = {
             // The plan names the owner model; read the live session so a TUI
             // switch is reflected here too.
             const env = await sessionModelEnv(context)
-            const res = await run(["python3", "-m", "harness", "--root", directory,
+            const res = await run(["python3", "-P", "-m", "harness", "--root", directory,
                                    "pipeline", "--json"], env)
             const text = res.text.trim()
             if (!text) {
@@ -3376,18 +3994,10 @@ const HarnessPlugin = {
             const text = String(input?.command ?? input?.action ?? "").trim()
             if (!text) return { content: "risk_check needs command or action" }
             try {
-              const { spawn } = await import("node:child_process")
-              const args = ["-m", "harness", "risk", "check", text, "--json"]
+              const args = ["python3", "-P", "-m", "harness", "--root", directory, "risk", "check", text, "--json"]
               if (input?.kind) args.push("--kind", String(input.kind))
-              const out = await new Promise<string>((resolve) => {
-                const proc = spawn("python3", args, { cwd: directory } as any)
-                let stdout = ""
-                let stderr = ""
-                proc.stdout.on("data", (d: any) => { stdout += String(d) })
-                proc.stderr.on("data", (d: any) => { stderr += String(d) })
-                proc.on("error", (e: any) => resolve(`ERROR ${e.message}`))
-                proc.on("close", () => resolve(stdout || stderr))
-              })
+              const res = await run(args, undefined, 30000)
+              const out = res.text || res.err
               let parsed: any = null
               try {
                 parsed = JSON.parse(out)
@@ -3470,7 +4080,8 @@ const HarnessPlugin = {
                   return { content: "secret_exec denied (policy): substituted URL changed origin" }
                 }
               }
-              const result = await runSecret([prepared.curlPath, "-q", ...finalArgv.slice(1)], 30000)
+              const config = curlConfigFromArgv(finalArgv)
+              const result = await runSecret([prepared.curlPath, "-q", "-K", "-"], 30000, config)
               const body = `exit ${result.code}\n${result.stdout}${result.stderr}`
                 + (result.truncated ? "\n[truncated at 64 KiB]" : "")
               return { content: redactTextSafe(body, sessionID) }
@@ -3493,8 +4104,9 @@ const HarnessPlugin = {
             "tokens or starting servers. area=mcp: list|add|remove|prune (add takes `command` or `url`, " +
             "`env`/`headers` as K=V objects); area=plugin: status|path|install|uninstall; " +
             "area=agents: list|status|install|uninstall (`harness-*` files only); area=skills: list|remove. " +
-            "`global: true` targets the user config instead of the project. Destructive actions " +
-            "(remove/uninstall/prune) preview unless `confirm: true` is passed; `dry_run` forces a preview.",
+            "`global: true` targets the user config instead of the project. Mutating actions " +
+            "(add/install/remove/uninstall/prune) and `global: true` preview unless `confirm: true` is passed; " +
+            "`dry_run` forces a preview without writing.",
           input: {
             type: "object",
             properties: {
@@ -3507,52 +4119,42 @@ const HarnessPlugin = {
               headers: { type: "object", additionalProperties: { type: "string" } },
               global: { type: "boolean", description: "write the user config instead of the project" },
               dry_run: { type: "boolean", description: "preview only, change nothing" },
-              confirm: { type: "boolean", description: "required to actually run a destructive action" },
+              confirm: { type: "boolean", description: "required to actually run any mutating action or target the global config" },
             },
             required: ["area", "action"],
             additionalProperties: false,
           },
           options: direct,
           execute: async (input: Rec) => {
-            const area = String(input?.area ?? "").trim().toLowerCase()
-            const action = String(input?.action ?? "").trim().toLowerCase()
-            const name = String(input?.name ?? "").trim()
+            const validation = manageValidationError(input)
+            if (validation) return { content: validation }
+            const { area, action, name, command, url } = manageAreaAction(input)
             const dryRun = input?.dry_run === true
             const confirm = input?.confirm === true
             const global_ = input?.global === true
             const pairs = (o: any): string[] =>
               Object.entries(o && typeof o === "object" && !Array.isArray(o) ? o : {})
                 .map(([k, v]) => `${k}=${String(v)}`)
-            const plan: Record<string, string[]> = {
-              mcp: ["list", "add", "remove", "prune"],
-              plugin: ["status", "path", "install", "uninstall"],
-              agents: ["list", "status", "install", "uninstall"],
-              skills: ["list", "remove"],
-            }
-            if (!plan[area]) return { content: `manage: unknown area ${area || "(none)"} — use mcp|plugin|agents|skills` }
-            if (!plan[area].includes(action)) {
-              return { content: `manage: ${area} has no action ${action || "(none)"} — use ${plan[area].join("|")}` }
-            }
-            if ((area === "mcp" || area === "skills") && /remove/.test(action) && !name) {
-              return { content: `manage: ${area} ${action} needs a name` }
-            }
-            if (area === "mcp" && action === "add" && !String(input?.command ?? "").trim() && !String(input?.url ?? "").trim()) {
-              return { content: "manage: mcp add needs `command` (local) or `url` (remote)" }
-            }
-            const destructive = /remove|uninstall/.test(action) || (action === "prune" && !dryRun)
-            if (destructive && !dryRun && !confirm) {
-              const target = name ? ` ${name}` : ""
+            const target = name ? ` ${name}` : ""
+            const scope = global_ ? " (global)" : ""
+            const mutating = (MANAGE_MUTATIONS[area] ?? []).includes(action)
+            if (manageNeedsConfirm(input) && !dryRun && !confirm) {
               return {
-                content: `manage: would run ${area} ${action}${target}. Nothing changed — call again with ` +
+                content: `manage: would run ${area} ${action}${target}${scope}. Nothing changed — call again with ` +
                   "`confirm: true` to apply it, or `dry_run: true` for the full preview.",
               }
             }
-            const argv = ["python3", "-m", "harness", "--root", directory]
+            const cliDryRun = (MANAGE_CLI_DRY_RUN[area] ?? []).includes(action)
+            if (dryRun && mutating && !cliDryRun) {
+              return {
+                content: `manage: would run ${area} ${action}${target}${scope} (dry run). Nothing changed — ` +
+                  "call again with `confirm: true` to apply it.",
+              }
+            }
+            const argv = ["python3", "-P", "-m", "harness", "--root", directory]
             if (area === "mcp") {
               argv.push("mcp", action)
               if (name) argv.push(name)
-              const command = String(input?.command ?? "").trim()
-              const url = String(input?.url ?? "").trim()
               if (command) argv.push("--command", command)
               if (url) argv.push("--url", url)
               for (const kv of pairs(input?.env)) argv.push("--env", kv)
@@ -3566,7 +4168,7 @@ const HarnessPlugin = {
               if (name) argv.push(name)
             }
             if (global_ && area !== "agents" && area !== "plugin") argv.push("--global")
-            if (dryRun) argv.push("--dry-run")
+            if (dryRun && cliDryRun) argv.push("--dry-run")
             const res = await run(argv)
             // A CLI failure explains itself on stderr (`skills remove: no skill
             // named ...`); reporting only the empty stdout hid every reason.
@@ -3616,6 +4218,11 @@ const HarnessPlugin = {
             const sid = String(context?.sessionID ?? "")
             if (!sid) return { content: "todowrite needs an active session (no sessionID in the tool context)" }
             const rows = await writeTodos(directory, sid, input?.todos)
+            if (!rows) {
+              return {
+                content: "todowrite failed: could not save the todo list (state DB unavailable or busy) — the previous list is unchanged",
+              }
+            }
             const summary = rows.map(todoLine).join("\n")
             return { content: `${rows.length} todo${rows.length === 1 ? "" : "s"} in this session:\n${summary}` }
           },
@@ -3806,5 +4413,5 @@ const HarnessPlugin = {
   },
 }
 
-export { detectSecretSpans, redactText, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp, condenseText, isCredentialName, looksNonSecret, recallFacts, staleInstallLine }
+export { detectSecretSpans, redactText, redactTextSafe, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp, condenseText, stripJsonc, isCredentialName, looksNonSecret, memSecret, recallFacts, staleInstallLine, writeUiState, writeTodos, sweepStaleWorkers, memSaveFact }
 export default HarnessPlugin

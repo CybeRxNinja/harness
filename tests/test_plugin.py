@@ -859,6 +859,10 @@ def test_plugin_worker_rows_track_subagent_calls():
     assert "UPDATE workers SET status=?, updated=? WHERE id=? AND status IN ('queued','running')" in text
     assert "function childSessionId(event: Rec): string" in text
     assert "ctx.session.wait({ sessionID: child })" in text, "background child owns the terminal row"
+    assert 'Promise.resolve(ctx.session.wait({ sessionID: child }))' in text, "the wait is bounded"
+    assert 'Promise.race([' in text and 'setTimeout(() => resolve("timeout"), timeoutMs)' in text
+    assert "clearTimeout(timer)" in text, "the timeout timer is cleared when the child settles"
+    assert 'status = outcome' in text and 'finishWorkerRow(projectDir, id, status, event)' in text
     assert "UPDATE workers SET status='running', child=?, updated=?" in text
     assert "worker hook failed" in text
 
@@ -871,15 +875,16 @@ def test_plugin_worker_sweep_retires_stale_rows():
     state the old pool wrote (TERMINAL in harness/rlm.py), never `stale`
     (that stays `harness doctor`'s computed rule). `updated` is kept so the
     panel keeps the stuck age, and terminal rows never match. A row watching
-    a background child is excluded: `updated` is its launch time, not a
-    heartbeat, so a long child must not be retired mid-flight.
+    a background child is not retired at the normal timeout (its detached
+    wait owns that transition) but the restart-safe sweep retires it after
+    twice the timeout so a lost/hung child cannot leave `running` forever.
     """
     srv = _srv_text()
     assert "const WORKER_TIMEOUT_DEFAULT_S = 600" in srv, "default parity with rlm.worker_timeout"
     assert "function sweepStaleWorkers(db: any, timeoutS: number): void" in srv
     sweep = srv[srv.index("function sweepStaleWorkers"):srv.index("function workerName")]
-    assert "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND (child IS NULL OR child='') AND updated < ?" in sweep
-    assert "Math.floor(Date.now() / 1000) - gap" in sweep, "epoch seconds, like the row writers"
+    assert "UPDATE workers SET status='timeout' WHERE status IN ('queued','running') AND ((child IS NULL OR child='') AND updated < ? OR (child IS NOT NULL AND child <> '' AND updated < ?))" in sweep
+    assert "now - gap" in sweep and "now - gap * 2" in sweep, "child rows get the generous threshold"
     assert "updated=?" not in sweep and "updated = ?" not in sweep, "the flip keeps the stuck age"
     assert "if (gap <= 0) return" in sweep, "a non-positive timeout retires nothing"
     assert "table missing or busy" in sweep, "best-effort: a lost table never breaks tool execution"
@@ -977,10 +982,11 @@ def test_plugin_worker_finished_writes_memory_note():
     drops). Best-effort: the worker row above is the record."""
     srv = _srv_text()
     body = srv[srv.index("async function finishWorkerRow"):srv.index("async function workerFinished")]
-    assert 'const noteStatus = status === "error" ? "blocked" : "done"' in body, "error→blocked, success→done"
+    assert 'const noteStatus = status === "done" ? "done" : "blocked"' in body, "done→done, error/timeout→blocked"
     assert "await finishWorkerRow(projectDir, id" in srv, "workerFinished routes through the note writer"
     assert "SELECT name, session FROM workers WHERE id=?" in body
-    assert "worker ${wname" in body and '? "finished" : "errored"' in body
+    assert "worker ${wname" in body and 'status === "timeout" ? "timed out"' in body
+    assert '? "errored" : "finished"' in body
     assert "if (note && !memSecret(note))" in body, "secret pre-check before the write"
     assert "const cfg = await memoryConfig(projectDir)" in body
     assert "if (cfg.enabled) memSaveFact(db, note" in body, "opt-out honored"
@@ -1247,7 +1253,7 @@ def test_tui_models_rows_are_computed_on_every_load():
     # carries the retry floor, so the walk must not sit behind that either)
     gate = tui.index("if (full || (!scanned && Date.now() >= slowNext)) {")
     assert "scanModels" not in tui[gate:tui.index("\n        }\n", gate)]
-    assert "warmedFor = sessionID" in tui and "setTimeout(() => void load(), 500)" in tui
+    assert "warmedFor = sessionID" in tui and "warmTimer = setTimeout(() => {" in tui
     # real step counts, not a hard-coded "1 step", justified left/right via
     # space-between: model left, steps right, split by a `·`
     # separator so the name can never glue to the count (`…2 steps`).
@@ -2741,3 +2747,219 @@ def test_plugin_history_dedupe_is_epoch_aware(tmp_path):
     assert out["edited"] == first + [{"role": "assistant", "content": "a1 EDITED"}], out["edited"]
     assert out["mark2"]["seen"] == 2, out["mark2"]
     assert out["mark2"]["last_hash"] == out["fnvEdited"], out["mark2"]
+
+
+def test_plugin_python_subprocesses_are_trusted_and_bounded():
+    """W4a B1/C4: every harness Python child is spawned from `/`, with `-P`
+    before `-m`/`-c` and the project only via `--root`; child output is read
+    through the bounded stream helper, including the risk_check CLI path."""
+    srv = _srv_text()
+    py_lines = [
+        line for line in srv.splitlines()
+        if '"python3"' in line and "cmds:" not in line
+    ]
+    assert py_lines, "expected python3 subprocess sites"
+    for line in py_lines:
+        assert '"python3", "-P"' in line, line
+        assert '"-I"' not in line, f"-I breaks harness imports: {line}"
+    assert srv.count('cwd: "/"') == 3, "run/runSecret/runBudget all pin trusted cwd"
+    assert not re.search(r"cwd:\s*(?:directory|projectDir|process\.cwd\(\))", srv)
+    assert "new Response(" not in srv, "never buffer an unbounded child stream"
+    assert len(re.findall(r"\b(?:bun|Bun)\.spawn\(", srv)) == 3
+    assert srv.count("readPipeCapped(") >= 6, "definition + both pipes in run/runSecret + runBudget"
+    assert "const CHILD_OUTPUT_CAP = 65536" in srv
+    risk = srv[srv.index('name: "risk_check"'):srv.index('name: "secret_exec"')]
+    assert 'const res = await run(args, undefined, 30000)' in risk
+    assert '"python3", "-P", "-m", "harness", "--root", directory' in risk
+    assert "Bun.spawn(" not in risk and "spawn(" not in risk
+
+
+def test_plugin_secret_exec_feeds_curl_config_via_stdin():
+    """W4a B6: the secret never appears in child argv; curl gets a quoted
+    config on stdin after policy and substituted-URL origin checks."""
+    srv = _srv_text()
+    block = srv[srv.index('name: "secret_exec"'):srv.index('name: "manage"')]
+    assert "const config = curlConfigFromArgv(finalArgv)" in block
+    assert 'runSecret([prepared.curlPath, "-q", "-K", "-"], 30000, config)' in block
+    assert "...finalArgv.slice(1)" not in block, "secret-bearing argv must not reach spawn"
+    assert block.index("secretPolicy(") < block.index("substituteRef(") < block.index("new URL(") < block.index("curlConfigFromArgv(")
+    assert "redactTextSafe(body, sessionID)" in block
+    assert "result.truncated" in block
+
+
+def test_plugin_auto_memory_history_redacts_and_db_is_private():
+    """W4a B7: transcript rows and FTS copies are redacted (or suppressed)
+    before INSERT, and the plugin-created state DB/dir are owner-only."""
+    srv = _srv_text()
+    cap = srv[srv.index("async function captureHistory"):srv.index("// Lesson loop")]
+    assert "redactTextSafe(raw, sessionID)" in cap
+    assert "memSecret(safe)" in cap and "detectSecretSpans(safe).length" in cap
+    assert "raw.slice(0, HIST_MAX_CONTENT)" not in cap
+    assert "raw.slice(0, HIST_MAX_FTS)" not in cap
+    assert cap.index("redactTextSafe(raw, sessionID)") < cap.index("INSERT INTO messages")
+    assert "clipped" in cap and "safe.slice(0, HIST_MAX_FTS)" in cap
+    db = srv[srv.index("async function memDb"):srv.index("function memSaveFact")]
+    assert "mkdirSync(dir, { recursive: true, mode: 0o700 })" in db
+    assert "chmodSync(dir, 0o700)" in db
+    assert "chmodSync(file, 0o600)" in db
+    assert "secureDbFiles()" in db
+
+
+def test_plugin_skill_view_and_jsonc_use_safe_boundaries():
+    """W4a B5/A2: readSkill resolves real paths before reading, and every
+    plugin JSONC strip uses the string-aware scanner (never blind regexes)."""
+    srv = _srv_text()
+    assert "export async function skillRealTarget" in srv
+    start = srv.index("export async function skillRealTarget")
+    fn = srv[start:srv.index("const SKILL_STOP", start)]
+    assert "fs.realpath(base)" in fn and "fs.realpath(target)" in fn
+    assert "path.relative(realBase, realTarget)" in fn
+    rs = srv[srv.index("async function readSkill"):srv.index("function stateDir")]
+    assert "skillRealTarget(base, target)" in rs
+    assert "skillRealTarget(dirname(skillPath), skillPath)" in rs
+    assert "await readFile(target)" not in rs, "never read the unresolved target"
+    assert srv.count("stripJsonc(") == 4, "definition + secrets/plugin/memory config readers"
+    assert r'replace(/\/\*[\s\S]*?\*\//g, "")' not in srv
+    assert r"replace(/(^|\s)\/\/.*$/gm" not in srv
+
+
+def test_plugin_redaction_hardening_and_memory_parity():
+    """W4a B8/C1/C2/A11: fail-closed redaction, bounded vaults, code-aware
+    detection, and Python's placeholder-value exemption in memSecret."""
+    srv = _srv_text()
+    assert "const MIN_SECRET_VALUE_LEN = 6" in srv
+    assert "const MAX_VAULT_SESSIONS = 64" in srv
+    assert 'return "[redacted]"' in srv, "redactTextSafe must fail closed"
+    assert "if (/[()\\[\\]{}.,;]/.test(v)) return null" in srv
+    assert "let vault = SECRET_VAULTS.get(sessionID)" in srv
+    vault = srv[srv.index("function getVault"):srv.index("function stripJsonc")]
+    assert "SECRET_VAULTS.delete(sessionID)" in vault and "SECRET_VAULTS.set(sessionID, existing)" in vault
+    assert vault.index("SECRET_VAULTS.delete(sessionID)") < vault.index("MAX_VAULT_SESSIONS")
+    mem = srv[srv.index("function memSecret"):srv.index("/** The durable lines")]
+    assert "MEM_GENERIC_SECRET" in mem and "MEM_PLACEHOLDER_VALUE.test(value)" in mem
+    assert "const MEM_PLACEHOLDER_VALUE" in srv
+
+
+def test_plugin_fact_writes_are_unique_and_conflict_safe():
+    """W4b A12: memDb enforces normalized uniqueness and installs the same FTS
+    triggers as store.py; memSaveFact uses INSERT OR IGNORE and reports a lost
+    race as 0 (duplicate) instead of inserting a second row or a bogus id."""
+    srv = _srv_text()
+    db = srv[srv.index("async function memDb"):srv.index("function memSaveFact")]
+    assert "CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(text, tokenize='porter')" in db
+    assert "CREATE TRIGGER IF NOT EXISTS facts_fts_ai AFTER INSERT ON facts" in db
+    assert "CREATE TRIGGER IF NOT EXISTS facts_fts_ad AFTER DELETE ON facts" in db
+    assert "DELETE FROM facts WHERE id NOT IN (SELECT MIN(id) FROM facts GROUP BY lower(text))" in db
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS idx_facts_norm ON facts(lower(text))" in db
+    assert "DELETE FROM facts_fts WHERE rowid NOT IN (SELECT id FROM facts)" in db
+    assert "INSERT INTO facts_fts(rowid, text) SELECT id, text FROM facts f" in db
+    save = srv[srv.index("function memSaveFact"):srv.index("interface MemSeenState")]
+    assert "INSERT OR IGNORE INTO facts(text,source,ts) VALUES(?,?,?)" in save
+    assert "INSERT INTO facts(text,source,ts)" not in save
+    assert "SELECT changes() AS n" in save and "if (!changes) return 0" in save
+    assert "SELECT last_insert_rowid() AS id" in save
+
+
+def test_plugin_lesson_recall_never_falls_back_to_unrelated_entries():
+    """W4b A6: a non-empty query matching no MEMORY.md entry returns nothing;
+    only an empty/termless query may list the newest lessons."""
+    srv = _srv_text()
+    body = srv[srv.index("async function lessonFacts"):srv.index("async function recallFacts")]
+    assert "return (q.length ? hits : entries).slice(-limit)" in body
+    assert "(hits.length ? hits : entries)" not in body
+
+
+def test_plugin_todowrite_transaction_and_failure_reporting():
+    """W4b C3: todo replacement is one transaction (rollback on insert failure)
+    and a DB failure returns null so the tool reports the failure instead of a
+    deceptive zero-todo success."""
+    srv = _srv_text()
+    body = srv[srv.index("async function writeTodos"):srv.index("/** Words long enough")]
+    assert "Promise<Rec[] | null>" in body
+    assert "if (!db) return null" in body
+    assert body.index('db.run("BEGIN IMMEDIATE")') < body.index('db.run("DELETE FROM todos WHERE session = ?"')
+    assert body.index('db.run("DELETE FROM todos WHERE session = ?"') < body.index('db.run("INSERT INTO todos')
+    assert body.index('db.run("INSERT INTO todos') < body.index('db.run("COMMIT")')
+    assert 'db.run("ROLLBACK")' in body
+    assert "return null" in body and "return []" not in body
+    assert "console.error(`[harness] todo write failed: ${short(e)}`)" in body
+    tool = srv[srv.index('name: "todowrite"'):srv.index('name: "todoread"')]
+    assert "if (!rows)" in tool and "todowrite failed: could not save the todo list" in tool
+
+
+def test_plugin_ui_state_writes_are_atomic_and_serialized():
+    """W4b C5: each write uses a unique tmp path and per-target promise queue
+    so concurrent updates merge instead of racing on one `.tmp`."""
+    srv = _srv_text()
+    body = srv[srv.index("const UI_STATE_QUEUE"):srv.index("function escapeLike")]
+    assert "const UI_STATE_QUEUE = new Map<string, Promise<void>>()" in body
+    assert "const prev = UI_STATE_QUEUE.get(target) ?? Promise.resolve()" in body
+    assert "const run = prev.catch(() => {}).then(async () => {" in body
+    assert "const tmp = `${target}.${process.pid}.${++uiStateTmpSeq}.tmp`" in body
+    assert "await fs.rename(tmp, target)" in body
+    assert body.index("UI_STATE_QUEUE.set(target, run)") < body.index("await run")
+    assert "if (UI_STATE_QUEUE.get(target) === run) UI_STATE_QUEUE.delete(target)" in body
+
+
+def test_plugin_auto_memory_uses_incremental_cursor_and_lru_seen():
+    """W4b C8: captureMemory only normalizes the unseen assistant tail using a
+    count+hash cursor, advances it after DB work succeeds, and caps the
+    per-session memSeen map with LRU eviction instead of walking whole history."""
+    srv = _srv_text()
+    assert "interface MemSeenState" in srv
+    assert "const MEM_SEEN_SESSIONS = 100" in srv
+    seen = srv[srv.index("function memSeenFor"):srv.index("// History feed:")]
+    assert "memSeen.delete(sessionID)" in seen and "memSeen.set(sessionID, existing)" in seen
+    assert "if (memSeen.size >= MEM_SEEN_SESSIONS)" in seen
+    assert "memSeen.delete(oldest)" in seen
+    body = srv[srv.index("async function captureMemory"):srv.index("/** Per-file unified-diff")]
+    assert "function memAssistantTexts" not in srv
+    assert "state.count > 0 && state.count <= messages.length" in body
+    assert "histHash(memMessageText(prev)) === state.lastHash" in body
+    assert "for (let i = start; i < messages.length; i++)" in body
+    assert body.index("await captureHistory(db, sessionID, messages)") < body.index("state.seen.add(h)")
+    assert body.index("state.seen.add(h)") < body.index("state.count = messages.length")
+    assert "state.lastHash = histHash(memMessageText(messages[messages.length - 1] as Rec))" in body
+
+
+def test_plugin_install_gate_memoizes_per_directory_with_retry_ttl():
+    """W4b C10: the install gate is keyed per project directory, caches valid
+    answers briefly, and retries empty/error answers after a short delay
+    instead of pinning one global promise/verdict forever."""
+    srv = _srv_text()
+    assert "let installGateCheck" not in srv
+    assert "const installGateChecks = new Map<string, InstallGateEntry>()" in srv
+    assert "const INSTALL_GATE_TTL_MS = 60_000" in srv
+    assert "const INSTALL_GATE_RETRY_MS = 5_000" in srv
+    body = srv[srv.index("function installGateLine"):srv.index("const NUDGE_MARK")]
+    assert 'const key = String(directory ?? "")' in body
+    assert "const hit = installGateChecks.get(key)" in body
+    assert "now - hit.at < (hit.ok ? INSTALL_GATE_TTL_MS : INSTALL_GATE_RETRY_MS)" in body
+    assert "entry.ok = false" in body and "entry.ok = true" in body
+    assert "installGateChecks.delete(key)" in body and "installGateChecks.set(key, entry)" in body
+    assert "if (installGateChecks.size > 50)" in body
+
+
+def test_plugin_manage_confirm_gates_and_input_validation():
+    """W4b B3: every mutating manage action and global targeting is
+    confirm-gated; name/command/url are validated before spawning the CLI, and
+    dry_run never falls through to a mutating CLI that ignores --dry-run."""
+    srv = _srv_text()
+    assert 'mcp: ["add", "remove", "prune"]' in srv
+    assert 'plugin: ["install", "uninstall"]' in srv
+    assert 'agents: ["install", "uninstall"]' in srv
+    assert 'skills: ["remove"]' in srv
+    assert "export function manageNeedsConfirm" in srv
+    assert "if (input?.global === true) return true" in srv
+    assert "export function manageValidationError" in srv
+    assert "MANAGE_NAME_RE" in srv and "function validManageUrl" in srv
+    validate = srv[srv.index("function validManageUrl"):srv.index("const HarnessPlugin")]
+    assert 'name.startsWith("-")' in validate and "MANAGE_NAME_RE.test(name)" in validate
+    assert 'parsed.protocol === "http:" || parsed.protocol === "https:"' in validate
+    assert 'command.startsWith("-")' in validate
+    tool = srv[srv.index('name: "manage"'):srv.index('name: "todowrite"')]
+    assert "const validation = manageValidationError(input)" in tool
+    assert "if (manageNeedsConfirm(input) && !dryRun && !confirm)" in tool
+    assert "if (dryRun && mutating && !cliDryRun)" in tool
+    assert 'if (dryRun && cliDryRun) argv.push("--dry-run")' in tool
+    assert "destructive" not in tool

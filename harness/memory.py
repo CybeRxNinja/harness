@@ -26,7 +26,10 @@ stays staged.
 """
 from __future__ import annotations
 
+import os
 import re
+import sqlite3
+import tempfile
 import time
 from pathlib import Path
 
@@ -84,6 +87,16 @@ SECRET_RES = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}"),  # JWT
 )
+
+
+def _positive_int(value, default: int) -> int:
+    """Clamp a config integer to >= 1; unusable or non-positive values fall
+    back to `default` so a zero/negative knob cannot wipe remembered state."""
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = 0
+    return max(1, n if n > 0 else int(default))
 
 
 def normalize(text: str) -> str:
@@ -173,16 +186,31 @@ def save_fact(con, text: str, source: str = "chat", max_facts: int = 2000) -> in
     """Store one durable fact. Returns its id, or 0 when it was a duplicate.
 
     Dedupe is on the normalized text; secrets are refused outright (a memory
-    that leaks a key is worse than a forgetful one).
+    that leaks a key is worse than a forgetful one). The unique expression
+    index on `lower(text)` (store._migrate) is the real guard: a writer that
+    loses the check-then-insert race gets 0 instead of a second row.
     """
     norm = _clip(normalize(text), MAX_FACT_LEN)
     # both forms: normalization must never be able to hide a credential
     if len(norm) < 8 or is_secretish(norm) or is_secretish(text) or _dupe(con, norm):
         return 0
-    cur = con.execute("INSERT INTO facts(text,source,ts) VALUES(?,?,?)",
-                      (norm, source, int(time.time())))
-    _enforce_fact_cap(con, max_facts)
-    con.commit()
+    max_facts = _positive_int(max_facts, 2000)
+    try:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        cur = con.execute("INSERT OR IGNORE INTO facts(text,source,ts) VALUES(?,?,?)",
+                          (norm, source, int(time.time())))
+        if int(cur.rowcount or 0) <= 0:
+            con.commit()
+            return 0
+        _enforce_fact_cap(con, max_facts)
+        con.commit()
+    except sqlite3.IntegrityError:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        return 0
     return int(cur.lastrowid or 0)
 
 
@@ -298,6 +326,11 @@ def progress(con, session: str, text: str, status: str = "note") -> int:
     return save_fact(con, _clip(f"{tag} [{session[:24]}]: {line}", MAX_FACT_LEN), tag)
 
 
+def _like_escape(term: str) -> str:
+    """Escape LIKE wildcards so a term is matched literally (plugin parity)."""
+    return str(term).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _fact_hits(con, ws: list[str], cap: int) -> list[tuple]:
     """Fact rows (text, source, id) worth scoring for `ws`, newest first.
 
@@ -320,10 +353,10 @@ def _fact_hits(con, ws: list[str], cap: int) -> list[tuple]:
         except Exception:
             pass
     try:
-        where = " OR ".join("text LIKE ?" for _ in ws)
+        where = " OR ".join("text LIKE ? ESCAPE '\\'" for _ in ws)
         return con.execute(
             f"SELECT text,source,id FROM facts WHERE {where} ORDER BY id DESC LIMIT ?",
-            (*[f"%{w}%" for w in ws], cap)).fetchall()
+            (*[f"%{_like_escape(w)}%" for w in ws], cap)).fetchall()
     except Exception:
         return []
 
@@ -409,18 +442,19 @@ def prune_pending(con, retention_days: int = 30, cap: int = PENDING_CAP) -> dict
     exception: they wait for a human, not for more evidence, so the cap trims
     lessons only and an approval is never silently thrown away.
     """
-    cutoff = int(time.time()) - max(0, int(retention_days)) * 86400
+    cutoff = int(time.time()) - _positive_int(retention_days, 30) * 86400
     try:
         expired = con.execute("DELETE FROM pending WHERE ts < ?", (cutoff,)).rowcount
     except Exception:
         expired = 0
     trimmed = 0
-    if int(cap) > 0:
+    cap = _positive_int(cap, PENDING_CAP)
+    if cap > 0:
         try:
             trimmed = con.execute(
                 "DELETE FROM pending WHERE kind='lesson' AND id NOT IN "
                 "(SELECT id FROM pending WHERE kind='lesson' ORDER BY id DESC LIMIT ?)",
-                (int(cap),)).rowcount
+                (cap,)).rowcount
         except Exception:
             trimmed = 0
     con.commit()
@@ -440,27 +474,70 @@ def evidence(con, name: str) -> list[str]:
     return list(dict.fromkeys(normalize(d)[:600] for (d,) in rows if normalize(d)))
 
 
-def _read_entries(path: Path) -> tuple[str, list[str]]:
-    """(header, entries) — entries are the `- [...]` lines, oldest first."""
+def _atomic_write(path: Path, text: str) -> None:
+    """Write through a unique temp file in the same dir, then os.replace.
+
+    A fixed `<name>.tmp` let two writers (CLI approve + auto_refine) clobber
+    each other's bytes; a unique temp means each writer's file is its own and
+    the rename is atomic. mkstemp also creates the temp owner-only.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp",
+                                    dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _read_entries(path: Path) -> tuple[list[str], list[str]]:
+    """(lines, entries) — every file line verbatim plus its `- [...]` entries.
+
+    Non-entry lines (the header, `## Notes`, hand-written prose) are data, not
+    padding: the old reader dropped everything after the first entry, so one
+    add_lesson permanently lost a notes block. Order is kept so a rewrite puts
+    each line back where it was.
+    """
     try:
         lines = path.read_text().splitlines()
     except Exception:
-        return "", []
-    header, entries = [], []
+        return [], []
+    return lines, [ln for ln in lines if ln.startswith("- ")]
+
+
+def _write_entries(path: Path, lines: list[str], entries: list[str],
+                   cap_lines: int) -> None:
+    """Rewrite the file keeping every non-entry line; trim only old entries."""
+    cap = _positive_int(cap_lines, 200)
+    kept = entries[-cap:] if len(entries) > cap else list(entries)
+    raw_entries = [ln for ln in lines if ln.startswith("- ")]
+    drop = len(entries) - len(kept)  # oldest entries over the cap
+    drop_raw = min(drop, len(raw_entries))
+    kept_raw = raw_entries[drop_raw:]
+    new_entries = kept[len(kept_raw):]
+    out: list[str] = []
+    if not any(ln.strip() and not ln.startswith("- ") for ln in lines):
+        out.append(MEMORY_HEADER.format(cap=cap))
+    seen = 0
     for ln in lines:
         if ln.startswith("- "):
-            entries.append(ln)
-        elif not entries:
-            header.append(ln)
-    return "\n".join(header).strip(), entries
-
-
-def _write_entries(path: Path, header: str, entries: list[str], cap_lines: int) -> None:
-    cap = max(1, int(cap_lines or 200))
-    kept = entries[-cap:] if len(entries) > cap else entries
-    head = header or MEMORY_HEADER.format(cap=cap)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(head + "\n" + ("\n".join(kept) + "\n" if kept else ""))
+            seen += 1
+            if seen <= drop_raw:
+                continue
+        out.append(ln)
+    out.extend(new_entries)
+    _atomic_write(path, "\n".join(out) + "\n" if out else "")
 
 
 def add_lesson(memory_path: str | Path, name: str, text: str, cap_lines: int = 200) -> bool:
@@ -470,22 +547,27 @@ def add_lesson(memory_path: str | Path, name: str, text: str, cap_lines: int = 2
     if not body or is_secretish(body):
         return False
     entry = f"- [{name[:60]}] {_clip(body, 500)}"
-    header, entries = _read_entries(p)
+    lines, entries = _read_entries(p)
     if entry in entries:
         return False
     entries.append(entry)
-    _write_entries(p, header, entries, cap_lines)
+    _write_entries(p, lines, entries, cap_lines)
     return True
 
 
 def approve(con, pid: int, memory_file_path, cap_lines: int = 200) -> bool:
-    """Manually approve one staged item (the CLI path)."""
+    """Manually approve one staged item (the CLI path).
+
+    Returns False when the item is missing or `add_lesson` refused it (a
+    secret-shaped lesson); a refused row stays staged so the owner can see why
+    instead of the CLI reporting an approval that wrote nothing.
+    """
     row = con.execute("SELECT kind,name,diff FROM pending WHERE id=?", (pid,)).fetchone()
     if not row:
         return False
     kind, name, diff = row
-    if kind == "lesson":
-        add_lesson(memory_file_path, name, diff, cap_lines)
+    if kind == "lesson" and not add_lesson(memory_file_path, name, diff, cap_lines):
+        return False
     con.execute("DELETE FROM pending WHERE id=?", (pid,))
     con.commit()
     return True
@@ -524,10 +606,12 @@ def auto_refine(con, memory_path, min_evidence: int = 2, cap_lines: int = 200) -
 def prune(con, retention_days: int = 30) -> int:
     """Drop facts older than `retention_days`, keeping decisions and progress.
 
-    Notes decay; why-decisions and where-the-work-got-to do not.
+    Notes decay; why-decisions and where-the-work-got-to do not. A zero or
+    negative window is clamped to the default: `retention_days=-1` used to put
+    the cutoff in the future and delete every decayable fact at once.
     """
     keep = ("lesson", "decision", "done", "blocked", "progress", "turn", "agent")
-    cutoff = int(time.time()) - int(retention_days) * 86400
+    cutoff = int(time.time()) - _positive_int(retention_days, 30) * 86400
     try:
         cur = con.execute(
             "DELETE FROM facts WHERE ts < ? AND source NOT IN ("
@@ -553,8 +637,8 @@ def capture_turn(con, session: str, text: str, verified: bool = False,
     if not mend.get("enabled", True):
         return {"facts": [], "progress": 0, "verified": verified, "promoted": [],
                 "skipped": "memory disabled"}
-    cap = int(mend.get("cap_lines", 200))
-    max_facts = int(mend.get("max_facts", 2000))
+    cap = _positive_int(mend.get("cap_lines", 200), 200)
+    max_facts = _positive_int(mend.get("max_facts", 2000), 2000)
     ids = remember(con, text, source="done" if verified else "turn",
                    max_facts=max_facts)
     if error:
@@ -570,7 +654,7 @@ def capture_turn(con, session: str, text: str, verified: bool = False,
     promoted: list[str] = []
     if root is not None:
         promoted = auto_refine(con, memory_file(root), min_evidence=2, cap_lines=cap)
-    prune(con, int(mend.get("retention_days", 30)))
+    prune(con, _positive_int(mend.get("retention_days", 30), 30))
     return {"facts": ids, "progress": pid, "verified": verified, "promoted": promoted}
 
 

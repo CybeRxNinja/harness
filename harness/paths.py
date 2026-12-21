@@ -21,11 +21,15 @@ LEGACY = ".harness"
 
 
 def state_dir(root: str | Path) -> Path:
-    """<root>/.opencode/harness (created on demand)."""
+    """<root>/.opencode/harness (created on demand, mode 0700)."""
     p = Path(root).resolve()
     for part in STATE_PARTS:
         p = p / part
     p.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(p, 0o700)
+    except OSError:
+        pass
     return p
 
 
@@ -51,15 +55,20 @@ def project_config_file(project_dir: str | Path) -> Path:
     return Path(project_dir).resolve() / ".opencode" / "harness.jsonc"
 
 
-def opencode_default_model() -> str:
-    """The `model` opencode itself will run with: user config, then cwd.
+def opencode_default_model(root: str | Path | None = None) -> str:
+    """The `model` opencode itself will run with: user config, then project.
 
-    This is the session's model — the one every harness agent inherits. Empty
-    means opencode has no `model` key either; there is no fallback model
-    router, so the caller must ask the owner to pick one.
+    With `root` the project probe reads `<root>/opencode.json` before the
+    caller's cwd, so an explicit `--root` (or another project's tool call)
+    never picks up the wrong project's model. Without it, cwd is used as
+    before. Empty means opencode has no `model` key either; there is no
+    fallback model router, so the caller must ask the owner to pick one.
     """
-    for cand in (opencode_config_dir() / "opencode.json",
-                 Path.cwd() / "opencode.json"):
+    cands = [opencode_config_dir() / "opencode.json"]
+    if root is not None:
+        cands.append(Path(root).resolve() / "opencode.json")
+    cands.append(Path.cwd() / "opencode.json")
+    for cand in cands:
         try:
             d = json.loads(cand.read_text())
             m = str(d.get("model", "")).strip()

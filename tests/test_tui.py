@@ -479,8 +479,8 @@ def test_tui_load_reports_whether_a_pass_ran_and_then_commits_the_signature():
     import re
 
     verdicts = re.findall(r"return (?:true|false)", body)
-    assert verdicts == ["return false", "return false", "return true"], (
-        f"the scope gate, the queued guard, then the accepting end: {verdicts}"
+    assert verdicts == ["return false", "return false", "return false", "return true"], (
+        f"the disposed guard, the scope gate, the queued guard, then the accepting end: {verdicts}"
     )
     # The scope gate answers before the mutex: a project that did not opt in
     # must not even queue a read.
@@ -563,6 +563,99 @@ def test_tui_dispose_releases_every_timer_it_started():
     # the nudge is a one-shot that the fast path can leave pending
     assert "famTimer = setTimeout(() => {" in tui
     assert "if (famTimer === null) {" in tui, "never stacked, so one clear is enough"
+
+
+def test_tui_dispose_is_guarded_and_tracks_one_shot_timers():
+    """C9: teardown sets `disposed`, every deferred callback checks it, and the
+    warm/repaint one-shots are tracked + cleared like the family nudge."""
+    tui = _tui_text()
+    assert "let disposed = false" in tui
+    assert "let repaintTimer: any = null" in tui
+    assert "let warmTimer: any = null" in tui
+
+    repaint = _region(tui, "const repaint = () => {", "const patch = (fn:")
+    assert repaint.index("if (disposed) return") < repaint.index("const r: any")
+    assert "repaintTimer = setTimeout(() => {" in repaint
+    assert "repaintTimer = null" in repaint
+    assert "if (disposed) return" in repaint[repaint.index("repaintTimer = setTimeout"):]
+
+    patch = _region(tui, "const patch = (fn: (draft: Rec) => void) => {", "/** Any number of rows")
+    assert patch.index("if (disposed) return") < patch.index("setView")
+    assert "      repaint()\n    }" in patch
+
+    load = _region(
+        tui,
+        "const load = async (full = false, opts: Rec = {}): Promise<boolean> => {",
+        "const notes: string[] = []",
+    )
+    assert load.index("if (disposed) return false") < load.index("if (!optedIn) return false")
+
+    warm = _region(tui, "if (!disposed && warmedFor !== sessionID) {", "// A changed family size")
+    assert "warmTimer = setTimeout(() => {" in warm
+    assert "warmTimer = null" in warm
+    assert "if (!disposed) void load()" in warm
+
+    fam = _region(tui, "if (!disposed && famCount !== famSeen) {",
+                  "          }\n        }\n      } catch (e) {")
+    assert "famTimer = null" in fam and "if (!disposed) void load()" in fam
+
+    cleanup = tui[tui.index("return () => {"):]
+    assert cleanup.index("disposed = true") < cleanup.index("clearInterval(timer)")
+    for handle in ("warmTimer", "repaintTimer"):
+        assert f"if ({handle} !== null) {{" in cleanup
+        assert f"clearTimeout({handle})" in cleanup
+        assert f"{handle} = null" in cleanup
+    poll = _region(tui, "timer = setInterval(() => {", "if (lastRender === 0")
+    assert "if (disposed) return" in poll
+    anim = _region(tui, "animTimer = setInterval(() => {", "}, ANIM_MS)")
+    assert anim.index("if (disposed) return") < anim.index("if (!animating()) return")
+
+
+def test_tui_plugin_scope_uses_string_aware_jsonc_scanner():
+    """A2: `plugin.scope` must not be parsed by blind regex stripping; the
+    scanner preserves comment/trailing-comma lookalikes inside JSON strings."""
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    tui = _tui_text()
+    assert "function stripJsonc(text: string): string {" in tui
+    scope = _region(tui, "const scopeIn = (file: string): string => {", "const userFile =")
+    assert 'stripJsonc(String(fs.readFileSync(file, "utf8")))' in scope
+    assert r'replace(/\/\*[\s\S]*?\*\//g, "")' not in scope
+    assert r"replace(/(^|\s)\/\/.*$/gm" not in scope
+    node = shutil.which("node")
+    if not node:
+        print("node not found - stripJsonc behavioural case skipped")
+        return
+    fn = _region(tui, "function stripJsonc(text: string): string {",
+                 "\n/**\n * Effective stage plan")
+    script = fn + r'''
+const raw = `{
+  // leading comment
+  "note": "a // b",
+  "other": "a /* x */ c",
+  "third": "v,}",
+  "plugin": { /* inline */ "scope": "off", },
+}`
+const code = stripJsonc(raw)
+const doc = JSON.parse(code)
+const blk = code.match(/"plugin"\s*:\s*\{([^}]*)\}/)?.[1] ?? ""
+const scope = blk.match(/"scope"\s*:\s*"(project|global|off)"/i)?.[1]?.toLowerCase() ?? ""
+console.log(JSON.stringify({ doc, scope }))
+'''
+    path = Path(__file__).resolve().parent.parent / ".opencode" / "temp" / "tui_jsonc_scope.ts"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(script)
+    r = subprocess.run([node, str(path)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stderr[-800:]
+    out = json.loads(r.stdout)
+    assert out["doc"]["note"] == "a // b"
+    assert out["doc"]["other"] == "a /* x */ c"
+    assert out["doc"]["third"] == "v,}"
+    assert out["doc"]["plugin"]["scope"] == "off"
+    assert out["scope"] == "off"
 
 
 def test_tui_fast_path_ride_the_existing_poll_timer():

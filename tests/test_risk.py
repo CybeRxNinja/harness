@@ -5,6 +5,7 @@ every grep trains the owner to approve reflexively, which is worse than not
 asking at all. So both directions are pinned — nothing safe may ask, and every
 irreversible action must ask with a reason a human can act on.
 """
+import fnmatch
 import json
 
 import pytest
@@ -111,16 +112,19 @@ def test_ordinary_reversible_commands_run_unattended():
 
 def test_the_permission_map_asks_on_system_installs_and_outside_scratch():
     """The map opencode enforces must match the classifier the model consults
-    (risk.py is the one source): installs outside the project and scratch
-    outside it ask; the project-local install and the daily workflow do not."""
+    (risk.py is the one source): the default is strict (`*`: ask) with an
+    explicit safe allowlist, and installs outside the project / scratch ask."""
     m = R.bash_permission_map()
-    assert m["*"] == "allow"
+    assert m["*"] == "ask"
     for key in ("pip install", "pip install *", "playwright install *",
                 "npx playwright install *", "apt-get install *", "brew install",
                 "python3 /tmp*", "tee /tmp*"):
         assert m.get(key) == "ask", (key, m.get(key))
-    for key in ("npm install *", "pytest *", "git status *", "python *"):
-        assert m.get(key) != "ask", (key, m.get(key))
+    for key in ("pytest *", "git status *", "python -m pytest *", "ls *"):
+        assert m.get(key) == "allow", (key, m.get(key))
+    # broad interpreters/wrappers are not on the allowlist
+    for key in ("python", "python3", "node", "bun", "env", "pnpm", "make"):
+        assert m.get(key) != "allow", key
 
 
 def test_writes_are_safe_inside_the_project_and_ask_outside_it():
@@ -182,14 +186,42 @@ def test_batch_verdict_asks_once_about_the_irreversible_subset():
 
 # --- the generated opencode policy -----------------------------------------
 
-def test_permission_map_allows_by_default_and_asks_only_for_damage():
+def test_permission_map_is_strict_by_default_with_explicit_safe_allowlist():
     m = R.bash_permission_map()
-    assert m["*"] == "allow"
+    assert m["*"] == "ask"
+    for safe in ("pytest", "pytest *", "python -m pytest", "python -m pytest *",
+                 "python -m unittest", "git status *", "ls", "ls *", "grep *",
+                 "cat *", "npm test", "opencode --version"):
+        assert m.get(safe) == "allow", (safe, m.get(safe))
     asking = {k for k, v in m.items() if v == "ask"}
     assert "git push" in asking and "rm" in asking and "terraform destroy" in asking
-    for safe in ("pytest", "git status", "ls", "grep", "cat", "npm test"):
-        assert safe not in asking, safe
-        assert safe not in m or m[safe] == "allow"
+
+
+def _map_allows(m, cmd):
+    """Last-match-wins verdict for a glob-style mapping, as opencode applies it."""
+    verdict = None
+    for pat, rule in m.items():
+        if fnmatch.fnmatchcase(cmd, pat):
+            verdict = rule
+    return verdict == "allow"
+
+
+def test_permission_map_asks_for_wrappers_interpreters_and_git_c():
+    m = R.bash_permission_map()
+    assert m["*"] == "ask"
+    for cmd in ("python -c 'import os'", "python3 -c 'print(1)'",
+                "node -e 'console.log(1)'", "bun -e '1'",
+                "bash -c 'rm -rf /'", "sh -c 'id'", "env FOO=1 ls",
+                "xargs rm", "git -C . push --force", "git -c a=b push -f",
+                "find . -delete"):
+        assert not _map_allows(m, cmd), (cmd, m)
+    # wrapped destructive forms have explicit ask patterns after the allows
+    assert m["git -C * push*"] == "ask"
+    assert m["find * -delete"] == "ask"
+    # the safe allowlist still matches known observation/test commands
+    for cmd in ("pytest -q", "python -m pytest tests", "python -m unittest discover",
+                "git status --porcelain", "ls -la", "grep -rn foo src"):
+        assert _map_allows(m, cmd), (cmd, m)
 
 
 def test_every_destructive_rule_has_both_a_bare_and_an_argument_form():
@@ -201,10 +233,16 @@ def test_every_destructive_rule_has_both_a_bare_and_an_argument_form():
 
 
 def test_catch_all_is_written_before_the_destructive_rules():
-    """Rules are last-match-wins, so `*` must not come after the asks."""
+    """Rules are last-match-wins, so `*` comes first and destructive asks last."""
     keys = list(R.bash_permission_map())
     assert keys[0] == "*"
-    assert all(k == "*" or R.bash_permission_map()[k] == "ask" for k in keys)
+    m = R.bash_permission_map()
+    assert m["*"] == "ask"
+    last_allow = max(i for i, k in enumerate(keys) if m[k] == "allow")
+    first_destructive = min(keys.index(c) for c in R._DESTRUCTIVE_BASH)
+    assert first_destructive > last_allow
+    assert keys.index("find * -delete") > last_allow
+    assert keys.index("git -C * push*") > last_allow
 
 
 def test_read_only_agents_deny_edits_without_prompting_about_them():
@@ -212,16 +250,51 @@ def test_read_only_agents_deny_edits_without_prompting_about_them():
     assert perm["edit"] == "deny"          # a floor, not a question
     assert perm["webfetch"] == "allow"     # reads never need the owner
     assert perm["task"] == "allow"
-    # bash stays allowed so opencode advertises `shell` (zen's free-tier gate
-    # 403s any request whose tool list has no `shell`)
-    assert isinstance(perm["bash"], dict) and perm["bash"]["*"] == "allow"
+    # bash stays declared (opencode advertises `shell`, zen's free-tier gate),
+    # but the default is the strict ask map, not allow
+    assert isinstance(perm["bash"], dict) and perm["bash"]["*"] == "ask"
+    assert perm["bash"]["pytest"] == "allow"
 
 
 def test_strict_map_asks_for_unknown_commands_but_still_allows_known_safe_ones():
-    m = R.bash_permission_map(allow_safe=False)
+    m = R.bash_permission_map()
     assert m["*"] == "ask"
     assert m["pytest"] == "allow" and m["git status *"] == "allow"
     assert m["git push"] == "ask" and m["rm *"] == "ask"
+    # allow_safe=False is the strictest form: no safe allowlist at all
+    strictest = R.bash_permission_map(allow_safe=False)
+    assert strictest["*"] == "ask" and "pytest" not in strictest
+
+
+@pytest.mark.parametrize("action", [
+    "read a.py && rm -rf ~",
+    "cat /etc/passwd; sudo rm -rf /",
+    "write x; rm -rf /",
+    "ls && rm -rf build",
+    "read $(rm -rf /)",
+    "git -C . push --force",
+    "git -c user.name=x push --force origin main",
+])
+def test_compound_or_wrapped_commands_cannot_use_a_safe_shortcut(action):
+    v = R.assess(action)
+    assert v["ask"] is True, (action, v)
+    assert v["risk"] == R.DESTRUCTIVE, (action, v)
+    assert v["irreversible"] is True, (action, v)
+
+
+def test_git_dash_c_push_is_force_push_not_plain_push_or_safe():
+    v = R.assess("git -C . push --force")
+    assert "overwritten" in v["reason"], v
+    plain = R.assess("git -C . push origin main")
+    assert plain["ask"] is True and "remote" in plain["reason"], plain
+
+
+def test_find_delete_is_destructive_but_plain_find_stays_safe():
+    v = R.assess("find . -delete")
+    assert v["ask"] is True, v
+    assert v["risk"] == R.DESTRUCTIVE and v["irreversible"] is True, v
+    assert R.assess("find . -name '*.py'")["ask"] is False
+    assert R.assess("find . -name '*.py'")["risk"] == R.SAFE
 
 
 def test_risk_assess_flags_destructive_and_batches(tmp_path):

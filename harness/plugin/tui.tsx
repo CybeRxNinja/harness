@@ -22,7 +22,7 @@
 //   * no duplicate "Context" section — opencode already renders one — so the
 //     panel adds what it doesn't show (breakdown, window size, skills, memory).
 //
-// Contract (probed live on opencode 2.0.11, never assumed):
+// Contract (probed on the opencode 2.x line, re-verified against the V2 docs for v2.5.1, never assumed):
 //   * Lives beside server.ts in ~/.config/opencode/plugins/harness/. The loader
 //     probes a plugin DIRECTORY for `server.*` and `tui.*` entrypoints and sets
 //     features.tui (the flag the Plugins panel filters on) only when a tui
@@ -849,6 +849,92 @@ function stateDb(directory: string): string {
 }
 
 /**
+ * Strip `//`/`/* *\/` comments and trailing commas outside JSON strings,
+ * matching `stripJsonc()` in server.ts and `_strip_jsonc()` in
+ * harness/config.py. A blind regex corrupts `"a // b"`, `"a /* x *\/ c"` and
+ * `"v,}"`: scan with string/escape state instead.
+ */
+function stripJsonc(text: string): string {
+  const src = String(text ?? "")
+  const out: string[] = []
+  let i = 0
+  let inString = false
+  const n = src.length
+  while (i < n) {
+    const ch = src[i]
+    if (inString) {
+      out.push(ch)
+      if (ch === "\\" && i + 1 < n) {
+        out.push(src[i + 1])
+        i += 2
+        continue
+      }
+      if (ch === '"') inString = false
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out.push(ch)
+      i += 1
+      continue
+    }
+    if (ch === "/" && i + 1 < n) {
+      const nxt = src[i + 1]
+      if (nxt === "/") {
+        i += 2
+        while (i < n && src[i] !== "\r" && src[i] !== "\n") i += 1
+        continue
+      }
+      if (nxt === "*") {
+        i += 2
+        while (i + 1 < n && !(src[i] === "*" && src[i + 1] === "/")) i += 1
+        i = i + 1 < n ? i + 2 : n
+        continue
+      }
+    }
+    out.push(ch)
+    i += 1
+  }
+  const cleaned = out.join("")
+  const out2: string[] = []
+  i = 0
+  inString = false
+  const m = cleaned.length
+  while (i < m) {
+    const ch = cleaned[i]
+    if (inString) {
+      out2.push(ch)
+      if (ch === "\\" && i + 1 < m) {
+        out2.push(cleaned[i + 1])
+        i += 2
+        continue
+      }
+      if (ch === '"') inString = false
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+      out2.push(ch)
+      i += 1
+      continue
+    }
+    if (ch === ",") {
+      let j = i + 1
+      while (j < m && (cleaned[j] === " " || cleaned[j] === "\t" || cleaned[j] === "\r" || cleaned[j] === "\n")) j += 1
+      if (j < m && (cleaned[j] === "}" || cleaned[j] === "]")) {
+        i += 1
+        continue
+      }
+    }
+    out2.push(ch)
+    i += 1
+  }
+  return out2.join("")
+}
+
+/**
  * Effective stage plan → compact sidebar lines (document: harness/pipeline.py).
  * Kept narrow on purpose: the row's job is order, skip state, workers and the
  * trigger set, and detail lines truncate rather than wrap in the panel.
@@ -918,7 +1004,9 @@ function pipelineLines(doc: Rec): string[] {
  * the plan's default model comes from it), so editing config refreshes the row
  * on the next pass without one process per poll.
  */
-let pipelineCache: { key: string; lines: string[]; value: string } | null = null
+const PIPELINE_RETRY_MS = 30000
+
+let pipelineCache: { key: string; lines: string[]; value: string; until: number } | null = null
 
 function pipelineStamp(directory: string, fs: any): string {
   if (!fs?.statSync) return ""
@@ -958,21 +1046,41 @@ async function pipelinePlan(directory: string): Promise<{ lines: string[]; value
     fs = null
   }
   const key = `${directory}|${pipelineStamp(directory, fs)}`
-  if (pipelineCache !== null && pipelineCache.key === key) return pipelineCache
+  if (pipelineCache !== null && pipelineCache.key === key &&
+      (pipelineCache.until === 0 || Date.now() < pipelineCache.until)) return pipelineCache
   let doc: Rec | null = null
-  await settle((async () => {
-    try {
-      if (typeof Bun === "undefined" || typeof Bun.spawn !== "function") return
-      const proc = Bun.spawn(
-        ["python3", "-m", "harness", "--root", directory, "pipeline", "--json"],
-        { stdout: "pipe", stderr: "ignore" },
+  let proc: any = null
+  let timer: any = null
+  try {
+    if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {
+      proc = Bun.spawn(
+        ["python3", "-P", "-m", "harness", "--root", directory, "pipeline", "--json"],
+        { stdout: "pipe", stderr: "ignore", cwd: "/" },
       )
-      const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited])
+      const [text, code] = await Promise.race([
+        Promise.all([new Response(proc.stdout).text(), proc.exited]),
+        new Promise<any>((resolve) => {
+          timer = setTimeout(() => {
+            try {
+              proc?.kill?.()
+            } catch {
+              /* already exited */
+            }
+            resolve(["", -1])
+          }, SCAN_MS)
+        }),
+      ]) as [string, number]
       if (code === 0) doc = JSON.parse(text)
-    } catch {
-      /* no python, harness not installed, bad JSON: say unavailable */
     }
-  })(), SCAN_MS)
+  } catch {
+    /* no python, harness not installed, bad JSON: retry after the short TTL */
+  } finally {
+    try {
+      if (timer !== null) clearTimeout(timer)
+    } catch {
+      /* already fired */
+    }
+  }
   const got: Rec = (doc as unknown as Rec) || {}
   const stages = Array.isArray(got.stages) ? got.stages : []
   const lines = stages.length ? pipelineLines(got) : []
@@ -984,7 +1092,10 @@ async function pipelinePlan(directory: string): Promise<{ lines: string[]; value
         `${Number(got.max_spawns ?? 0)} spawns`
       : "unavailable",
   }
-  pipelineCache = { key, ...out }
+  // A valid plan is stable until its config stamp changes. A failure or
+  // timeout is transient (cold python, busy box): cache it only briefly so
+  // the next pass retries instead of pinning "unavailable" for the session.
+  pipelineCache = { key, ...out, until: stages.length ? 0 : Date.now() + PIPELINE_RETRY_MS }
   return out
 }
 
@@ -1026,6 +1137,12 @@ const HarnessTui = {
     } catch (e) {
       log(`storage.memory unavailable (${short(e)}) — rows cannot expand`)
     }
+    // Teardown can race a pending timer or an in-flight load. `disposed` is
+    // checked by every deferred callback, and every timer handle is stored so
+    // the cleanup below can release it.
+    let disposed = false
+    let repaintTimer: any = null
+    let warmTimer: any = null
     /**
      * Ask opencode to repaint. The rows below come from a plugin store and from
      * plain reads — neither is a host signal — so opencode has no reason to
@@ -1038,11 +1155,14 @@ const HarnessTui = {
      * re-entrant, and a re-entrant repaint is what a glitching screen looks like.
      */
     const repaint = () => {
+      if (disposed) return
       try {
         const r: any = ctx?.renderer
         const fn = r?.requestRender
-        if (typeof fn === "function") {
-          setTimeout(() => {
+        if (typeof fn === "function" && repaintTimer === null) {
+          repaintTimer = setTimeout(() => {
+            repaintTimer = null
+            if (disposed) return
             try {
               fn.call(r)
             } catch {
@@ -1055,6 +1175,7 @@ const HarnessTui = {
       }
     }
     const patch = (fn: (draft: Rec) => void) => {
+      if (disposed) return
       try {
         setView?.(fn)
       } catch (e) {
@@ -1262,9 +1383,7 @@ const HarnessTui = {
         const home = String(process.env.HOME ?? "")
         const scopeIn = (file: string): string => {
           try {
-            const code = String(fs.readFileSync(file, "utf8"))
-              .replace(/\/\*[\s\S]*?\*\//g, "")
-              .replace(/(^|\s)\/\/.*$/gm, "$1")
+            const code = stripJsonc(String(fs.readFileSync(file, "utf8")))
             const blk = code.match(/"plugin"\s*:\s*\{([^}]*)\}/)?.[1] ?? ""
             return blk.match(/"scope"\s*:\s*"(project|global|off)"/i)?.[1]?.toLowerCase() ?? ""
           } catch {
@@ -1817,6 +1936,8 @@ const HarnessTui = {
      * another pass was in flight is retried on the next tick, never swallowed.
      */
     const load = async (full = false, opts: Rec = {}): Promise<boolean> => {
+      // A released panel must not read or write anything any more.
+      if (disposed) return false
       // Nothing is read in a project that did not opt in (see the scope gate).
       if (!optedIn) return false
       // A `full` request must never be dropped on the floor: the session id
@@ -2080,21 +2201,26 @@ const HarnessTui = {
           // land on the NEXT pass. Nudge one so they appear with the session
           // instead of up to POLL_MS later (once per session — a self-scheduling
           // loop here would be a load storm).
-          if (warmedFor !== sessionID) {
+          if (!disposed && warmedFor !== sessionID) {
             warmedFor = sessionID
-            setTimeout(() => void load(), 500)
+            if (warmTimer === null) {
+              warmTimer = setTimeout(() => {
+                warmTimer = null
+                if (!disposed) void load()
+              }, 500)
+            }
           }
           // A changed family size means a subagent spawned or finished: nudge
           // ONE more pass so its usage lands in ~0.5s instead of a full poll.
           // The size is read from discovery's result, so the follow-up passes
           // see the new member and then stop: bounded at two nudges per spawn.
           const famCount = familyIds(data_, sessionID).length
-          if (famCount !== famSeen) {
+          if (!disposed && famCount !== famSeen) {
             famSeen = famCount
             if (famTimer === null) {
               famTimer = setTimeout(() => {
                 famTimer = null
-                void load()
+                if (!disposed) void load()
               }, 500)
             }
           }
@@ -2104,6 +2230,8 @@ const HarnessTui = {
       } finally {
         // A load just landed: the header's live dot and the icon pulse should
         // show it for a moment instead of the numbers mutating silently.
+        // `patch` itself no-ops after disposal; loading/pending flags still
+        // settle so nothing stays wedged.
         data.loadedAt = Date.now()
         patch((d) => {
           d.sessionID = sessionID
@@ -2146,11 +2274,11 @@ const HarnessTui = {
           // freshly loaded stats.
           d.rev = Number(d.rev ?? 0) + 1
         })
-        wake(2400)
+        if (!disposed) wake(2400)
         loading = false
         if (pendingFull) {
           pendingFull = false
-          void load(true)
+          if (!disposed) void load(true)
         }
         return true
       }
@@ -2191,6 +2319,7 @@ const HarnessTui = {
       // probe cannot see and re-syncs the message store. Same stand-down as
       // before, same single timer, released in the cleanup below.
       timer = setInterval(() => {
+        if (disposed) return
         if (lastRender === 0 || Date.now() - lastRender > POLL_MS * 4) return
         netTick += 1
         if (netTick % NET_EVERY !== 0) {
@@ -2239,6 +2368,7 @@ const HarnessTui = {
       // repaints the panel carries the animation — no direct render call, no
       // second renderer hook.
       animTimer = setInterval(() => {
+        if (disposed) return
         if (!animating()) return
         patch((d) => {
           d.frame = Number(d.frame ?? 0) + 1
@@ -3258,6 +3388,7 @@ const HarnessTui = {
     }
 
     return () => {
+      disposed = true
       try {
         if (timer) clearInterval(timer)
       } catch {
@@ -3272,12 +3403,28 @@ const HarnessTui = {
         /* already released */
       }
       try {
-        // The one-shot nudges (message-store warm, family growth) are timers
-        // too: a pending one after release would fire a pass into a plugin
-        // opencode has already torn down.
+        // The one-shot nudges (message-store warm, family growth) and the
+        // deferred repaint are timers too: a pending one after release would
+        // fire into a plugin opencode has already torn down.
         if (famTimer !== null) {
           clearTimeout(famTimer)
           famTimer = null
+        }
+      } catch {
+        /* already fired */
+      }
+      try {
+        if (warmTimer !== null) {
+          clearTimeout(warmTimer)
+          warmTimer = null
+        }
+      } catch {
+        /* already fired */
+      }
+      try {
+        if (repaintTimer !== null) {
+          clearTimeout(repaintTimer)
+          repaintTimer = null
         }
       } catch {
         /* already fired */

@@ -37,3 +37,37 @@ def test_state_dir_layout_and_migration(tmp_path):
     legacy.mkdir()
     (legacy / "other.db").write_text("x")
     assert migrate_legacy(r) == "both"
+
+
+def test_state_dir_is_private_even_when_preexisting(tmp_path):
+    from harness.paths import state_dir
+    r = tmp_path / "proj"
+    r.mkdir()
+    p = state_dir(r)
+    assert (p.stat().st_mode & 0o777) == 0o700
+    p.chmod(0o755)
+    assert state_dir(r) == p
+    assert (p.stat().st_mode & 0o777) == 0o700
+
+
+def test_opencode_default_model_prefers_the_explicit_root(tmp_path, monkeypatch):
+    import json
+    from harness.paths import opencode_default_model
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-cfg"))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "opencode.json").write_text(json.dumps({"model": "cwd/model"}))
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "opencode.json").write_text(json.dumps({"model": "root/model"}))
+    monkeypatch.chdir(cwd)
+    assert opencode_default_model(root) == "root/model"
+    assert opencode_default_model() == "cwd/model"
+
+    # the user config still wins, as before
+    cfgdir = tmp_path / "cfg"
+    (cfgdir / "opencode").mkdir(parents=True)
+    (cfgdir / "opencode" / "opencode.json").write_text(
+        json.dumps({"model": "user/model"}))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfgdir))
+    assert opencode_default_model(root) == "user/model"

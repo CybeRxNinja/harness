@@ -56,8 +56,9 @@ ledger used to close a plan box on a verified turn; todos are the plan now.) See
 You choose one model in opencode; every harness agent and subagent inherits it.
 There is no per-role model, reasoning variant, probe, fallback or pin. A TUI
 switch wins because the session row is the only durable record of the choice;
-`models.model`, `HARNESS_MODEL` and `opencode.json`'s `model` are fallbacks for
-a call with no live session. `harness models sync` / `status` / `list` describe
+with no live session, `models.model`, `HARNESS_MODEL`, `opencode.json`'s
+`model`, the latest root-session model (`last-session`) and the TUI's recent
+model (`recent`) are fallbacks in that order. `harness models sync` / `status` / `list` describe
 what the install can name and what is free — they never route. `harness models
 list --free` is the shortlist when the owner wants to pick a free model.
 

@@ -264,7 +264,7 @@ install). If your opencode hides the sidebar, the palette has `Show sidebar`
 (`ctrl+x` then `b`). Note opencode puts its own context block at the top of the
 sidebar — ours sits underneath it.
 
-Implementation notes worth keeping (all probed against opencode 2.0.11):
+Implementation notes worth keeping (all probed on the opencode 2.x line, re-verified against the V2 docs for v2.5.1):
 
 - `ctx.keymap.layer` throws `Keymap.Provider is missing` unless called from
   inside a slot's render component, so commands register from the `app` slot.

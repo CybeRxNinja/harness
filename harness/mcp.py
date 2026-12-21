@@ -18,6 +18,7 @@ import re
 import shutil
 import stat
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 from .config import _strip_jsonc
@@ -26,6 +27,23 @@ from .paths import opencode_config_dir
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 HEADER_KEY_RE = re.compile(r"^[^\s=]+$")
+_URL_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _valid_url(url: str) -> bool:
+    """http(s) URL with a host and no leading dash/control chars.
+
+    `--url` takes the value as the next argv token, so a URL that starts with
+    `-` is parsed by opencode as a flag (the same argv injection a leading-dash
+    server name would be); control characters are refused outright.
+    """
+    if not url or url.startswith("-") or _URL_CTRL_RE.search(url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
 
 
 def config_file(root: str | Path = ".", global_: bool = False) -> Path:
@@ -76,7 +94,7 @@ def servers(root: str | Path = ".") -> list[dict]:
                 "url": str(spec.get("url") or ""),
                 "environment": _keys(spec.get("environment")),
                 "headers": _keys(spec.get("headers")),
-                "enabled": spec.get("enabled") is not False,
+                "enabled": spec.get("enabled") is not False and spec.get("disabled") is not True,
                 "config": str(path),
             }
     return [found[name] for name in sorted(found)]
@@ -110,7 +128,7 @@ def add(root: str | Path = ".", name: str = "", command: list[str] | None = None
         global_: bool = False) -> dict:
     """Add or update one server through opencode's own `mcp add`."""
     name = str(name or "").strip()
-    if not NAME_RE.match(name):
+    if name.startswith("-") or not NAME_RE.match(name):
         return {"ok": False, "code": 2,
                 "out": f"invalid MCP name {name!r}: use letters, digits, . _ - (max 64)"}
     url = str(url or "").strip()
@@ -118,6 +136,9 @@ def add(root: str | Path = ".", name: str = "", command: list[str] | None = None
     if bool(command) == bool(url):
         return {"ok": False, "code": 2,
                 "out": "give exactly one of --command (local) or --url (remote)"}
+    if url and not _valid_url(url):
+        return {"ok": False, "code": 2,
+                "out": f"invalid MCP url {url!r}: use http:// or https:// with no leading '-'"}
     env = [(str(k), str(v)) for k, v in (env or [])]
     headers = [(str(k), str(v)) for k, v in (headers or [])]
     for key, _ in env:

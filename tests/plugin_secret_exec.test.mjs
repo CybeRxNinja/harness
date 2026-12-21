@@ -6,6 +6,7 @@ const {
   resolveSecretMeta,
   substituteRef,
   prepareSecretExec,
+  curlConfigFromArgv,
 } = await import("../harness/plugin/harness.ts");
 
 const SID = "ses_secret_exec_test";
@@ -116,5 +117,38 @@ describe("prepareSecretExec denials", () => {
     assert.equal(out.envKey, "GITHUB_TOKEN");
     assert.equal(out.value, "ghp_aaa111bbb222");
     assert.ok(out.curlPath.startsWith("/"));
+  });
+});
+
+describe("secret_exec curl config on stdin (B6)", () => {
+  it("puts values in config with escaping and emits URLs last", () => {
+    const secret = 's3cr"et\\value';
+    const argv = [
+      "curl", "-sS", "-XPOST",
+      "-HAuthorization: Bearer " + secret,
+      "--data-raw=q=" + secret,
+      "https://api.github.com/x",
+    ];
+    const cfg = curlConfigFromArgv(argv);
+    const lines = cfg.trimEnd().split("\n");
+    assert.deepEqual(lines.slice(0, 3), ["silent", "show-error", 'request = "POST"']);
+    assert.equal(lines[3], 'header = "Authorization: Bearer s3cr\\"et\\\\value"');
+    assert.equal(lines[4], 'data-raw = "q=s3cr\\"et\\\\value"');
+    assert.equal(lines.at(-1), 'url = "https://api.github.com/x"');
+    assert.equal(cfg.includes(secret), false, "raw unescaped value never appears in config");
+    // The caller passes only the fixed argv to Bun.spawn; the secret is stdin.
+    const childArgv = ["curl", "-q", "-K", "-"];
+    assert.equal(childArgv.some((arg) => arg.includes(secret)), false);
+  });
+
+  it("accepts --url and --opt=value forms and throws on disallowed options", () => {
+    const cfg = curlConfigFromArgv([
+      "curl", "--url=https://api.github.com/a", "--header=X-Test: 1",
+    ]);
+    const lines = cfg.trimEnd().split("\n");
+    assert.equal(lines[0], 'header = "X-Test: 1"');
+    assert.equal(lines.at(-1), 'url = "https://api.github.com/a"');
+    assert.throws(() => curlConfigFromArgv(["curl", "--config", "/etc/passwd"]), /unsupported/);
+    assert.throws(() => curlConfigFromArgv(["wget", "https://api.github.com"]), /curl/);
   });
 });

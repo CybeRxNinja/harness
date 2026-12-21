@@ -5,6 +5,7 @@ inspect/repair operators (doctor/config/skills/memory/plugin/setup/tui).
 """
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -12,6 +13,7 @@ import pytest
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_MOCK", "1")
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("HARNESS_HOME", str(tmp_path / "home"))
     monkeypatch.delenv("HARNESS_MODEL", raising=False)
@@ -529,3 +531,157 @@ def test_init_opts_the_project_in_and_installs_seeds_and_agents(env, capsys, mon
     assert "already active" in second
     assert "agents: 0 new" in second, "agents are idempotent, not rewritten blindly"
     assert sorted((env / "cfg" / "opencode" / "agents").glob("harness-*.md")) == agents
+
+
+def test_cli_user_errors_exit_2_without_traceback(env, capsys):
+    checks = [
+        ("skills", "view", "nope"),
+        ("skills", "approve", "--ids", "abc"),
+        ("mcp", "add", "bad", "--command", '"unterminated'),
+        ("config", "get", "nope.dead"),
+        ("config", "set", "budgets.max_turns", "abc"),
+    ]
+    for argv in checks:
+        rc = cli(env, *argv)
+        cap = capsys.readouterr()
+        assert rc == 2, (argv, rc, cap)
+        assert "Traceback" not in cap.err, (argv, cap.err)
+        assert "harness:" in cap.err, (argv, cap.err)
+
+
+def test_malformed_config_has_no_traceback(env, capsys):
+    cfg = env / ".opencode" / "harness.jsonc"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("{ not valid json")
+    assert cli(env, "config", "show") == 0
+    cap = capsys.readouterr()
+    assert "Traceback" not in cap.err and "harness:" in cap.err
+    assert "budgets" in json.loads(cap.out)
+
+
+def test_tui_dry_run_creates_no_skills_or_state(env, capsys):
+    assert cli(env, "tui", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert "would:" in out
+    assert not (env / "home").exists(), "dry-run must not create HARNESS_HOME"
+    assert not (env / ".opencode").exists(), "dry-run must not create project state"
+
+
+def test_readonly_memory_and_skills_do_not_create_state(env, capsys):
+    for argv in (("memory", "show"), ("memory", "search", "anything"),
+                 ("memory", "pending"), ("skills", "list"), ("skills", "pending")):
+        assert cli(env, *argv) == 0, argv
+        capsys.readouterr()
+    assert not (env / ".opencode").exists(), "read-only commands created state"
+    assert cli(env, "skills", "view", "nope") == 2
+    cap = capsys.readouterr()
+    assert "Traceback" not in cap.err and "harness:" in cap.err
+    assert not (env / ".opencode").exists()
+
+
+def test_usage_report_and_quota_do_not_create_ledger(env, capsys, monkeypatch):
+    home = env / "home"
+    monkeypatch.setenv("HARNESS_OPENCODE_DB", str(env / "missing.db"))
+    assert cli(env, "usage", "report") == 0
+    capsys.readouterr()
+    assert not (home / "usage.jsonl").exists()
+    assert cli(env, "usage", "quota") == 0
+    capsys.readouterr()
+    assert not (home / "usage.jsonl").exists()
+    assert not home.exists(), "read-only usage commands must not create HARNESS_HOME"
+
+
+def test_usage_ingest_failure_exits_nonzero(env, capsys, monkeypatch):
+    monkeypatch.setenv("HARNESS_OPENCODE_DB", str(env / "missing.db"))
+    assert cli(env, "usage", "ingest") == 1
+    assert "ingest skipped" in capsys.readouterr().err
+    assert cli(env, "usage", "ingest", "--quiet") == 1
+    assert capsys.readouterr().err == ""
+    assert cli(env, "usage", "ingest", "--json") == 1
+    data = json.loads(capsys.readouterr().out)
+    assert data["ok"] is False and "not found" in data["error"]
+    assert not (env / "home" / "usage.jsonl").exists()
+
+
+def test_memory_save_positional_text_and_empty(env, capsys):
+    assert cli(env, "memory", "save", "the positional fact is durable") == 0
+    assert "saved" in capsys.readouterr().out
+    assert cli(env, "memory", "search", "positional") == 0
+    assert "positional fact is durable" in capsys.readouterr().out
+
+    assert cli(env, "memory", "save", "--text", "the flag fact is durable") == 0
+    assert "saved" in capsys.readouterr().out
+    assert cli(env, "memory", "search", "flag") == 0
+    assert "flag fact is durable" in capsys.readouterr().out
+
+    assert cli(env, "memory", "save", "   ") == 2
+    assert "harness" not in capsys.readouterr().out
+    assert cli(env, "memory", "save", "--text", "") == 2
+    capsys.readouterr()
+
+
+def test_setup_uses_configured_model_and_harness_model(env, capsys, monkeypatch):
+    from harness import cli as C
+    monkeypatch.setattr(C, "_find_opencode", lambda: "/usr/bin/opencode")
+    proj = env / "proj"
+    (proj / ".opencode").mkdir(parents=True)
+    (proj / ".opencode" / "harness.jsonc").write_text(
+        json.dumps({"models": {"model": "acme/configured"}}))
+    assert cli(env, "--root", str(proj), "setup") == 0
+    out = capsys.readouterr().out
+    assert "opencode default model: acme/configured" in out, out
+
+    (proj / ".opencode" / "harness.jsonc").write_text("{}\n")
+    monkeypatch.setenv("HARNESS_MODEL", "acme/from-env")
+    assert cli(env, "--root", str(proj), "setup") == 0
+    out = capsys.readouterr().out
+    assert "opencode default model: acme/from-env" in out, out
+
+
+def test_skills_approve_rolls_back_new_dir_and_is_retryable(env, capsys, monkeypatch):
+    from harness import skillpack as SP
+    from harness.store import connect
+
+    con = connect(env)
+    try:
+        con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES(?,?,?,?,0)",
+                    ("skill-create", "atomic-skill",
+                     "---\nname: atomic-skill\n---\nbody", "gist"))
+        con.commit()
+        pid = con.execute("SELECT id FROM pending").fetchone()[0]
+    finally:
+        con.close()
+
+    base = env / ".opencode" / "skills" / "atomic-skill"
+    real = SP.atomic_write
+    fail = {"on": True}
+
+    def flaky(path, data):
+        if fail["on"] and Path(path).name == SP.SOURCE_FILE:
+            raise OSError("disk full (injected)")
+        return real(path, data)
+
+    monkeypatch.setattr(SP, "atomic_write", flaky)
+    assert cli(env, "skills", "approve", "--ids", str(pid)) == 2
+    cap = capsys.readouterr()
+    assert "disk full" in cap.err and "Traceback" not in cap.err
+    assert not base.exists(), "new skill dir must be rolled back on failure"
+    con = connect(env)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM pending WHERE id=?",
+                           (pid,)).fetchone()[0] == 1
+    finally:
+        con.close()
+
+    fail["on"] = False
+    assert cli(env, "skills", "approve", "--ids", str(pid)) == 0
+    capsys.readouterr()
+    assert (base / "SKILL.md").read_text().endswith("body")
+    assert json.loads((base / SP.SOURCE_FILE).read_text())["repo"] == "harness-memory"
+    assert not [p for p in base.iterdir() if p.name.endswith(".tmp")]
+    con = connect(env)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM pending WHERE id=?",
+                           (pid,)).fetchone()[0] == 0
+    finally:
+        con.close()
