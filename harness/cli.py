@@ -672,7 +672,10 @@ def cmd_init(args) -> int:
         new = sum(1 for path in expected if not path.exists())
         A.install_managed_agents(root)
         print(f"agents: {new} new ({len(expected)} harness agents in {A.agents_dir()})")
-    print("restart opencode if it is already running")
+    if _reload_opencode():
+        print("opencode reloaded — loaded projects pick up the plugin and seed skills")
+    else:
+        print("restart opencode if it is already running")
     return 0
 
 
@@ -753,6 +756,31 @@ def _find_opencode() -> str | None:
     """Locate a stock `opencode` binary on PATH. No fork, no AppImage."""
     import shutil as _sh
     return _sh.which("opencode")
+
+
+def _reload_opencode() -> bool:
+    """Ask a running opencode service to rebuild loaded locations.
+
+    A project already open before `harness init` wrote its opt-in keeps the
+    plugin's inactive setup until reload; this makes the seeds appear without
+    a restart. Best effort: no-op under HARNESS_MOCK, without an opencode
+    binary, or when the background service is not running.
+    """
+    if os.environ.get("HARNESS_MOCK"):
+        return False
+    binary = _find_opencode()
+    if not binary:
+        return False
+    try:
+        status = subprocess.run([binary, "service", "status"],
+                                capture_output=True, text=True, timeout=10)
+        if status.returncode != 0:
+            return False
+        reload = subprocess.run([binary, "api", "post", "/api/location/reload"],
+                                capture_output=True, text=True, timeout=30)
+        return reload.returncode == 0
+    except Exception:
+        return False
 
 
 def _plugin_files() -> list[str]:
@@ -1021,8 +1049,11 @@ def cmd_plugin(args) -> int:
         root = _root(args)
         want = "project" if args.plugin_action == "enable" else "off"
         print(set_value(root, "plugin.scope", want, scope="project"))
-        print(f"plugin {'enabled' if want == 'project' else 'disabled'} for {Path(root).resolve()}"
-              " — restart opencode to apply")
+        line = (f"plugin {'enabled' if want == 'project' else 'disabled'} "
+                f"for {Path(root).resolve()}")
+        print(line + (" — opencode reloaded"
+                      if want == "project" and _reload_opencode()
+                      else " — restart opencode to apply"))
     elif args.plugin_action == "status":
         from .doctor import plugin_status
         from .config import load_config, plugin_active
@@ -1076,6 +1107,9 @@ def cmd_tui(args) -> int:
         cfg, _ = load_config(root)
         if plugin_scope(cfg) == "project" and not plugin_active(root, cfg)[0]:
             set_value(root, "plugin.scope", "project", scope="project")
+            # The location may already be loaded by a running service with the
+            # plugin inactive; rebuild it so this TUI launch sees the plugin.
+            _reload_opencode()
             print(f"enabled the harness plugin for {root} (.opencode/harness.jsonc)")
     except Exception as e:
         print(f"harness: could not opt this project in ({e}) — "

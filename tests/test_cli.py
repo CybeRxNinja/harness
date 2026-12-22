@@ -4,6 +4,7 @@ Live sessions run inside opencode; the CLI keeps the installer and the
 inspect/repair operators (doctor/config/skills/memory/plugin/setup/tui).
 """
 import json
+import subprocess
 import time
 from pathlib import Path
 
@@ -531,6 +532,61 @@ def test_init_opts_the_project_in_and_installs_seeds_and_agents(env, capsys, mon
     assert "already active" in second
     assert "agents: 0 new" in second, "agents are idempotent, not rewritten blindly"
     assert sorted((env / "cfg" / "opencode" / "agents").glob("harness-*.md")) == agents
+
+
+def test_init_reloads_loaded_opencode_locations(env, capsys, monkeypatch):
+    """`init` makes an already-loaded opencode location see the new opt-in."""
+    from harness import cli as C
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(C, "_find_opencode", lambda: "/usr/bin/opencode")
+    monkeypatch.delenv("HARNESS_MOCK", raising=False)
+    monkeypatch.setattr(C.subprocess, "run", fake_run)
+    home = env / "home"
+    proj = home / "proj"
+    proj.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(proj)
+
+    assert cli(env, "init") == 0
+    assert calls == [["/usr/bin/opencode", "service", "status"],
+                     ["/usr/bin/opencode", "api", "post", "/api/location/reload"]]
+    out = capsys.readouterr().out
+    assert "opencode reloaded" in out
+    assert "restart opencode if it is already running" not in out
+
+
+def test_init_falls_back_to_restart_message_when_reload_unavailable(env, capsys,
+                                                                    monkeypatch):
+    """No background service (or no binary): init keeps the restart advice."""
+    from harness import cli as C
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", "")
+
+    monkeypatch.setattr(C, "_find_opencode", lambda: "/usr/bin/opencode")
+    monkeypatch.delenv("HARNESS_MOCK", raising=False)
+    monkeypatch.setattr(C.subprocess, "run", fake_run)
+    home = env / "home"
+    proj = home / "proj"
+    proj.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(proj)
+
+    assert cli(env, "init") == 0
+    assert calls == [["/usr/bin/opencode", "service", "status"]]
+    out = capsys.readouterr().out
+    assert "restart opencode if it is already running" in out
+    assert "opencode reloaded" not in out
+
+    monkeypatch.setattr(C, "_find_opencode", lambda: None)
+    assert C._reload_opencode() is False
 
 
 def test_cli_user_errors_exit_2_without_traceback(env, capsys):
