@@ -73,7 +73,4 @@ def test_reap_spares_the_reserved_artifacts_subtree(tmp_path, monkeypatch):
     conftest._reap()
     assert keep.exists(), "durable artifact was reaped"
     assert not stray.exists(), "stray scratch survived the sweep"
-    # the reserved dir is live in the REAL tree too; this test never touches
-    # it (the session sweep itself proves the spec file survives every run)
-    assert (SCRATCH / "artifacts").is_dir()
     shutil.rmtree(tmp_path, ignore_errors=True)

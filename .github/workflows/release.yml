@@ -23,7 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Collect assets
         run: |
           set -euo pipefail
@@ -34,6 +34,10 @@ jobs:
           test -s dist/server.ts && test -s dist/tui.tsx
           grep -q 'export default' dist/server.ts
           grep -q 'ui.slot' dist/tui.tsx   # TUI entrypoint must register a slot
+          grep -q 'agent_reach' dist/server.ts
+          grep -q 'experimental\.automation' dist/server.ts
+          grep -q 'experimental\.job\.updated' dist/server.ts
+          grep -Eq 'permission\??\.hook' dist/server.ts
           ls -l dist
       - name: Create or update the release
         env:
