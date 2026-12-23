@@ -96,6 +96,8 @@ reported as a failure, not as success. In a session the same operation is
 `manage({area: "skills", action: "remove", name})`, which previews until
 `confirm: true`.
 
+Optional internet search: Agent-Reach is an external CLI whose skill can be linked into `~/.config/opencode/skills` or `<project>/.opencode/skills`; see `docs/agent-reach.md` (native `websearch`/`webfetch` stay first).
+
 Imported packs land in `<project>/.opencode/skills` (host-discovered) or
 `~/.config/opencode/skills` with `--global`, each skill carrying
 `.harness-source.json` (repo, ref, commit, licence, files). Untrusted text:

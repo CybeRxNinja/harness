@@ -21,7 +21,7 @@ NODE = shutil.which("node")
 ALL_TOOLS = [
     "skills_list", "skill_view", "memory_recall", "models_status",
     "pipeline", "risk_check",
-    "secret_exec", "manage", "todowrite", "todoread"]
+    "secret_exec", "manage", "todowrite", "todoread", "agent_reach"]
 
 # Loads the plugin exactly like opencode's plugin host does (default export +
 # setup(ctx)) against a recording stub context, then exercises the executors.
@@ -527,6 +527,24 @@ const setupOk = async (ctx: any): Promise<boolean> => {
   }
 }
 
+// agent_reach: read-only guard, no flag/Scheme smuggling, and a one-line
+// missing-binary hint instead of a throw (PATH points at an empty dir).
+{
+  out.agentReachSetup = await call("agent_reach", { action: "setup" })
+  out.agentReachLogin = await call("agent_reach", { action: "login" })
+  out.agentReachFlagQuery = await call("agent_reach", { action: "search", channel: "reddit", query: "-x" })
+  out.agentReachBadUrl = await call("agent_reach", { action: "read", url: "file:///etc/passwd" })
+  const prevPath = process.env.PATH
+  const emptyBin = mkdtempSync(join(SCRATCH, "harness-plugin-nobin-"))
+  scratchDirs.push(emptyBin)
+  process.env.PATH = emptyBin
+  try {
+    out.agentReachMissing = await call("agent_reach", { action: "version" })
+  } finally {
+    process.env.PATH = prevPath
+  }
+}
+
 // reaper: remove every fixture dir created above (project-local by
 // construction), so a passing run leaves nothing even behind
 for (const d of scratchDirs) {
@@ -918,6 +936,296 @@ def test_plugin_worker_sweep_retires_stale_rows():
         tui = Path(_plugin_files()[1]).read_text()
     assert "SELECT count(*) AS n FROM workers WHERE status IN ('queued','running')" in tui
     assert 'WORKER_LIVE.has(status) || status === "timeout"' in tui, "a retired row keeps `· timeout 21m`"
+
+
+NATIVE = r"""
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { Database } from "bun:sqlite"
+
+const file = process.argv[2]
+const mod: any = await import(file)
+const plug = mod.default
+const SCRATCH = (() => {
+  const base = resolve(process.cwd(), ".opencode", "temp")
+  mkdirSync(base, { recursive: true })
+  return base
+})()
+const scratchDirs: string[] = []
+const fixture = (prefix: string): string => {
+  const d = mkdtempSync(join(SCRATCH, prefix))
+  scratchDirs.push(d)
+  mkdirSync(join(d, ".opencode"), { recursive: true })
+  writeFileSync(join(d, ".opencode", "harness.jsonc"), "{}\n")
+  return d
+}
+
+function makeBaseCtx(dir: string) {
+  const skills: any[] = []
+  const tools: any[] = []
+  const hooks: any = {}
+  return {
+    skills, tools, hooks,
+    ctx: {
+      location: { directory: dir },
+      options: {},
+      skill: {
+        list: async () => skills,
+        transform: async (cb: any) => { await cb({ list: () => skills, add: (s: any) => skills.push(s) }) },
+      },
+      tool: {
+        transform: async (cb: any) => { await cb({ add: (t: any) => tools.push(t) }) },
+        hook: async (n: string, fn: any) => { hooks[`tool:${n}`] = fn },
+      },
+      session: {
+        hook: async (n: string, fn: any) => { hooks[`session:${n}`] = fn },
+        wait: async () => {},
+      },
+    } as any,
+  }
+}
+
+const out: any = {}
+
+// 1. absent automation/event APIs (older host): setup still activates
+{
+  const s = makeBaseCtx(fixture("harness-native-none-"))
+  const ret = await plug.setup(s.ctx)
+  out.noApisReturned = ret === undefined
+  out.noApisTools = s.tools.length
+  out.noApisContextHook = typeof s.hooks["session:context"]
+}
+
+// 2. native automation reconcile cases
+async function autoSetup(existing: any[] | ((dir: string) => any[]), opts: any = {}) {
+  const dir = fixture("harness-native-auto-")
+  const s = makeBaseCtx(dir)
+  const created: any[] = []
+  const deleted: any[] = []
+  const listed: any[] = []
+  const rows = typeof existing === "function" ? existing(dir) : existing
+  s.ctx.experimental = {
+    automation: {
+      list: async (q: any) => { listed.push(q); return rows },
+      delete: async (q: any) => { deleted.push(q); return { id: q?.automationID, removed: true } },
+      create: async (spec: any) => {
+        created.push(spec)
+        if (opts.failCreate) throw new Error("automations disabled or rejected")
+        return { id: "aut_created", status: "active", ...spec }
+      },
+    },
+  }
+  if (opts.disabled) s.ctx.config = { get: async () => ({ automations: false }) }
+  let ret: any
+  let threw = ""
+  try { ret = await plug.setup(s.ctx) } catch (e: any) { threw = String(e?.message ?? e) }
+  return { dir, created, deleted, listed, ret, threw }
+}
+
+{
+  const a = await autoSetup([])
+  out.autoCreated = a.created.length
+  out.autoListedWithDir = a.listed[0]?.directory === a.dir
+  out.autoSpec = a.created[0] ?? null
+  out.autoReturned = a.ret === undefined
+  out.autoThrew = a.threw
+  out.expectedDir = a.dir
+}
+{
+  const a = await autoSetup((dir) => [{ id: "aut_keep", status: "active", ...mod.autosyncAutomation(dir) }])
+  out.autoMatchCreated = a.created.length
+  out.autoMatchDeleted = a.deleted.length
+}
+{
+  const a = await autoSetup((dir) => [{
+    id: "aut_paused", status: "paused", ...mod.autosyncAutomation(dir),
+    trigger: { type: "every", every: "1 hour" }, action: { type: "shell", command: "old" },
+  }])
+  out.autoPausedCreated = a.created.length
+  out.autoPausedDeleted = a.deleted.length
+}
+{
+  const a = await autoSetup((dir) => [{
+    id: "aut_stale", status: "active", ...mod.autosyncAutomation(dir),
+    trigger: { type: "every", every: "1 hour" }, action: { type: "shell", command: "old" },
+  }])
+  out.autoStaleCreated = a.created.length
+  out.autoStaleDeleted = a.deleted.map((q: any) => q?.automationID)
+}
+{
+  const a = await autoSetup([], { disabled: true })
+  out.autoDisabledCreated = a.created.length
+  out.autoDisabledThrew = a.threw
+}
+{
+  const a = await autoSetup([], { failCreate: true })
+  out.autoFailCreatedAttempt = a.created.length
+  out.autoFailThrew = a.threw
+  out.autoFailReturned = a.ret === undefined
+}
+
+// 3. native job observation + pending race + fallback skip
+{
+  const dir = fixture("harness-native-jobs-")
+  const s = makeBaseCtx(dir)
+  let waitCalls = 0
+  s.ctx.session.wait = async () => { waitCalls++ }
+  const queue: any[] = []
+  const waiters: any[] = []
+  const subscribeCalls: any[] = []
+  const stream = {
+    [Symbol.asyncIterator]() {
+      return {
+        next() {
+          if (queue.length) return Promise.resolve({ value: queue.shift(), done: false })
+          return new Promise((resolve) => waiters.push(resolve))
+        },
+        return() { return Promise.resolve({ value: undefined, done: true }) },
+      }
+    },
+  }
+  const push = (ev: any) => {
+    if (waiters.length) waiters.shift()({ value: ev, done: false })
+    else queue.push(ev)
+  }
+  s.ctx.event = {
+    subscribe: (opts: any) => {
+      subscribeCalls.push(opts)
+      return stream
+    },
+  }
+  const ret = await plug.setup(s.ctx)
+  out.jobReturned = ret === undefined
+  out.jobSubscribeCalls = subscribeCalls.length
+  out.jobSubscribeTypes = subscribeCalls[0]?.types
+  out.jobHasSignal = Boolean(subscribeCalls[0]?.signal)
+
+  const dbPath = join(dir, ".opencode", "harness", "sessions.db")
+  const rows = () => {
+    const db = new Database(dbPath, { readonly: true })
+    try { return db.query("SELECT id, status, child FROM workers ORDER BY id").all() as any[] }
+    finally { db.close() }
+  }
+  const row = (id: string) => rows().find((r: any) => r.id === id)
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+  const waitFor = async (check: () => boolean, ms = 2000) => {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      try { if (check()) return true } catch {}
+      await sleep(10)
+    }
+    return false
+  }
+  const before = s.hooks["tool:execute.before"]
+  const after = s.hooks["tool:execute.after"]
+
+  // event after execute.after: terminal event finishes the row by child id
+  await before({ tool: "subagent", id: "call_1", sessionID: "ses_parent1", input: { description: "worker one" } })
+  await after({
+    tool: "subagent", id: "call_1", sessionID: "ses_parent1", status: "completed",
+    input: { description: "worker one" },
+    result: { metadata: { sessionID: "ses_childone" } },
+  })
+  out.jobAfterStatus = row("call_1")?.status
+  out.jobAfterChild = row("call_1")?.child
+  out.jobAfterWaitCalls = waitCalls
+  push({ type: "experimental.job.updated", data: { info: {
+    kind: "subagent", id: "job_1", sessionID: "ses_parent1", childSessionID: "ses_childone",
+    status: "completed", title: "worker one",
+  } } })
+  out.jobDone = await waitFor(() => row("call_1")?.status === "done")
+
+  // duplicate / late terminal events never clobber a terminal row
+  push({ type: "experimental.job.updated", data: { info: {
+    kind: "subagent", id: "job_1", sessionID: "ses_parent1", childSessionID: "ses_childone",
+    status: "cancelled", title: "worker one",
+  } } })
+  await sleep(60)
+  out.jobDuplicateStaysDone = row("call_1")?.status === "done"
+
+  // event-before-execute: pending terminal result is applied by workerFinished
+  push({ type: "experimental.job.updated", data: { info: {
+    kind: "subagent", id: "job_2", sessionID: "ses_parent1", childSessionID: "ses_childtwo",
+    status: "cancelled", title: "worker two",
+  } } })
+  await sleep(80)
+  await before({ tool: "subagent", id: "call_2", sessionID: "ses_parent1", input: { description: "worker two" } })
+  await after({
+    tool: "subagent", id: "call_2", sessionID: "ses_parent1", status: "completed",
+    input: { description: "worker two" },
+    result: { metadata: { sessionID: "ses_childtwo" } },
+  })
+  out.jobRaceStatus = row("call_2")?.status
+  out.jobRaceChild = row("call_2")?.child
+  out.jobWaitCallsTotal = waitCalls
+}
+
+for (const d of scratchDirs) {
+  try { rmSync(d, { recursive: true, force: true }) } catch {}
+}
+console.log(JSON.stringify(out))
+"""
+
+
+@pytest.mark.skipif(BUN is None, reason="bun is not installed")
+def test_plugin_native_automation_and_jobs(tmp_path):
+    """v2.6.7 native surfaces: setup reconciles the one owned autosync
+    automation, leaves matching/paused automations alone, recreates only a stale
+    active one, never falls back when disabled/failing, subscribes to
+    experimental.job.updated, finishes worker rows by childSessionID, and
+    applies a terminal job event that arrived before execute.after without
+    calling ctx.session.wait."""
+    from harness.cli import _plugin_files
+    script = tmp_path / "native.ts"
+    script.write_text(NATIVE)
+    env = {**os.environ, "HOME": str(tmp_path)}
+    r = subprocess.run([BUN, "run", str(script), _plugin_files()[0]],
+                       capture_output=True, text=True, timeout=180, cwd=str(REPO_ROOT), env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+
+    assert out["noApisReturned"] is True, out
+    assert out["noApisTools"] >= 10 and out["noApisContextHook"] == "function", out
+
+    assert out["autoCreated"] == 1, out
+    assert out["autoListedWithDir"] is True, out
+    assert out["autoReturned"] is True and out["autoThrew"] == "", out
+    spec = out["autoSpec"]
+    assert spec["name"] == "harness-autosync" and spec["directory"] == out["expectedDir"], spec
+    assert spec["trigger"] == {"type": "every", "every": "5 minutes"}, spec
+    assert spec["action"]["type"] == "shell", spec
+    assert "models sync --auto" in spec["action"]["command"], spec
+    assert "usage ingest --quiet" in spec["action"]["command"], spec
+    assert spec["timeout"] == "2 minutes", spec
+
+    assert out["autoMatchCreated"] == 0 and out["autoMatchDeleted"] == 0, out
+    assert out["autoPausedCreated"] == 0 and out["autoPausedDeleted"] == 0, out
+    assert out["autoStaleCreated"] == 1 and out["autoStaleDeleted"] == ["aut_stale"], out
+    assert out["autoDisabledCreated"] == 0 and out["autoDisabledThrew"] == "", out
+    assert out["autoFailCreatedAttempt"] == 1 and out["autoFailThrew"] == "", out
+    assert out["autoFailReturned"] is True, out
+
+    assert out["jobReturned"] is True, out
+    assert out["jobSubscribeCalls"] == 1, out
+    assert out["jobSubscribeTypes"] == ["experimental.job.updated"], out
+    assert out["jobHasSignal"] is True, out
+    assert out["jobAfterStatus"] == "running" and out["jobAfterChild"] == "ses_childone", out
+    assert out["jobAfterWaitCalls"] == 0, "native job events replace ctx.session.wait"
+    assert out["jobDone"] is True, out
+    assert out["jobDuplicateStaysDone"] is True, out
+    assert out["jobRaceStatus"] == "error" and out["jobRaceChild"] == "ses_childtwo", out
+    assert out["jobWaitCallsTotal"] == 0, out
+
+    # static pins: no new session hooks, the guard keeps kickAutosync out when
+    # native automations exist, and the native job path is wired
+    text = _srv_text()
+    assert "await ensureNativeAutomations(ctx, directory, log)" in text
+    assert "if (!nativeAutomations)" in text
+    assert "NATIVE_JOBS_ACTIVE" in text
+    assert "experimental.job.updated" in text
+    assert "UPDATE workers SET status=?, updated=? WHERE child=? AND status IN ('queued','running')" in text
+    assert "pendingJobs" in text
+    assert text.count('await ctx.session.hook(') == 2, "native automation/jobs add no session hooks"
 
 
 def _srv_text():
@@ -1550,6 +1858,46 @@ def test_plugin_features(tmp_path):
     assert out["degradeNoList"] is True and out["degradeNoListSeeds"] >= 11
     assert out["degradeSchemaDrift"] == "(nothing recalled — verify from the transcript instead)", out["degradeSchemaDrift"]
     assert out["degradeSchemaDriftBrief"] == 0
+
+    # agent_reach: management verbs never reach the CLI, leading '-' values are
+    # rejected before spawn, non-http(s) URLs are refused, and a missing
+    # optional binary answers with the one-line docs hint
+    assert "only read-only actions" in out["agentReachSetup"], out["agentReachSetup"]
+    assert "only read-only actions" in out["agentReachLogin"], out["agentReachLogin"]
+    assert "must not start with '-'" in out["agentReachFlagQuery"], out["agentReachFlagQuery"]
+    assert "valid http:// or https:// URL" in out["agentReachBadUrl"], out["agentReachBadUrl"]
+    assert out["agentReachMissing"] == "optional agent-reach not installed — see docs/agent-reach.md", out["agentReachMissing"]
+
+
+def test_plugin_registers_permission_review_hook():
+    """opencode asks for shell commands the generated allowlist missed (and
+    env-prefixed ones whose saved pattern cannot match); the hook settles only
+    ask decisions on simple commands with risk.py's verdict, fail-closed."""
+    srv = _srv_text()
+    assert "export function permissionShellCandidates" in srv
+    assert 'typeof ctx?.permission?.hook !== "function"' in srv
+    assert 'ctx.permission.hook("evaluate"' in srv
+    block = srv[srv.index('ctx.permission.hook("evaluate"'):]
+    assert "permissionShellCandidates(event.action, event.effect, event.resources)" in block
+    assert '"risk", "check", cmd, "--kind", "shell", "--json"' in block
+    assert 'parsed.risk === "safe" && parsed.ask === false' in block
+    assert 'event.effect = "allow"' in block
+    assert "event.effect = \"deny\"" not in block
+
+
+def test_plugin_agent_reach_tool_is_guarded():
+    """agent_reach exposes only the four read-only Agent-Reach actions through
+    no-shell argv built by the pure validator, with timeout/cap via run()."""
+    srv = _srv_text()
+    assert "export function agentReachArgv" in srv
+    assert 'const AGENT_REACH_ACTIONS = ["channels", "version", "read", "search"] as const' in srv
+    assert 'name: "agent_reach"' in srv
+    block = srv[srv.index('name: "agent_reach"'):]
+    assert "const built = agentReachArgv(input)" in block
+    assert "run(built.argv, undefined, 30000)" in block
+    assert "optional agent-reach not installed — see docs/agent-reach.md" in block
+    assert "Bun.spawn(" not in block and "spawn(" not in block
+    assert not re.search(r"^\s*import\s+(type\s+)?[{\*\w]", srv, re.M), "plugin must not use static imports"
 
 
 @pytest.mark.skipif(BUN is None, reason="bun is not installed")

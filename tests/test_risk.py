@@ -17,6 +17,10 @@ from harness import risk as R
     "read src/main.py", "glob **/*.py", "grep TODO src", "ls -la", "cat README.md",
     "git status --porcelain", "git diff HEAD", "git log --oneline -20",
     "git show HEAD", "git fetch origin", "pytest -q", "python -m pytest tests",
+    "HARNESS_MOCK=1 python -m pytest -q", "node --test tests/foo.test.mjs",
+    "FOO=1 git status --short", "nl -ba README.md", "diff a.py b.py",
+    "command -v opencode", "git ls-files", "cd src", "jq .name package.json",
+    "agent-reach version", "agent-reach read https://example.com/a",
     "ruff check .", "npm test", "cargo test", "harness doctor",
 ])
 def test_read_only_actions_never_ask(action):
@@ -123,7 +127,8 @@ def test_the_permission_map_asks_on_system_installs_and_outside_scratch():
     for key in ("pytest *", "git status *", "python -m pytest *", "ls *"):
         assert m.get(key) == "allow", (key, m.get(key))
     # broad interpreters/wrappers are not on the allowlist
-    for key in ("python", "python3", "node", "bun", "env", "pnpm", "make"):
+    for key in ("python", "python3", "node", "bun", "env", "pnpm", "make",
+                "command", "sed", "awk", "sort"):
         assert m.get(key) != "allow", key
 
 
@@ -175,6 +180,16 @@ def test_a_delete_with_a_where_clause_is_not_treated_as_a_full_wipe():
     assert R.assess("sqlite3 x 'DELETE FROM t WHERE id=3'", "shell")["ask"] is False
 
 
+def test_env_prefixed_commands_use_the_same_classification():
+    ok = R.assess("FOO=1 git status", "shell")
+    assert ok["risk"] == R.SAFE and ok["ask"] is False, ok
+    for cmd in ("FOO=1 rm -rf build", "FOO=1 git push origin main", "FOO=1 sudo ls"):
+        v = R.assess(cmd, "shell")
+        assert v["ask"] is True and v["risk"] == R.DESTRUCTIVE, (cmd, v)
+    # `env CMD` is a wrapper that runs arbitrary commands, not a safe read
+    assert R.assess("env FOO=1 ls", "shell")["risk"] != R.SAFE
+
+
 def test_batch_verdict_asks_once_about_the_irreversible_subset():
     out = R.assess_many(["read a.py", "pytest -q", "rm -rf build", "git push"])
     assert out["total"] == 4
@@ -191,10 +206,35 @@ def test_permission_map_is_strict_by_default_with_explicit_safe_allowlist():
     assert m["*"] == "ask"
     for safe in ("pytest", "pytest *", "python -m pytest", "python -m pytest *",
                  "python -m unittest", "git status *", "ls", "ls *", "grep *",
-                 "cat *", "npm test", "opencode --version"):
+                 "cat *", "npm test", "opencode --version",
+                 "HARNESS_MOCK=1 python -m pytest",
+                 "HARNESS_MOCK=1 python -m pytest *",
+                 "HARNESS_MOCK=1 python3 -m pytest",
+                 "HARNESS_MOCK=1 python3 -m pytest *",
+                 "node --test", "node --test *",
+                 "nl", "nl *", "diff *", "cd", "cd *", "command -v *",
+                 "agent-reach channels", "agent-reach version",
+                 "agent-reach read", "agent-reach read *"):
         assert m.get(safe) == "allow", (safe, m.get(safe))
     asking = {k for k, v in m.items() if v == "ask"}
     assert "git push" in asking and "rm" in asking and "terraform destroy" in asking
+
+
+def test_canonical_verify_commands_are_allowed_without_broadening_the_map():
+    m = R.bash_permission_map()
+    for cmd in ("HARNESS_MOCK=1 python -m pytest -q",
+                "HARNESS_MOCK=1 python3 -m pytest -q",
+                "node --test tests/foo.test.mjs"):
+        assert _map_allows(m, cmd), (cmd, m)
+        v = R.assess(cmd, "shell")
+        assert v["risk"] == R.SAFE and v["ask"] is False, v
+    for cmd in ("rm -rf build", "sudo ls", "git push origin main",
+                "git -C . push --force", "python -c 'import os'"):
+        assert not _map_allows(m, cmd), (cmd, m)
+    assert m["python -c*"] == "ask"
+    for cmd in ("rm -rf build", "sudo ls", "git push origin main",
+                "git -C . push --force"):
+        assert R.assess(cmd, "shell")["ask"] is True, cmd
 
 
 def _map_allows(m, cmd):

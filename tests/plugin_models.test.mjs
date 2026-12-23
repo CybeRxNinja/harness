@@ -1,9 +1,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-const { modelsStatusLines, autosyncGate, recallSignature, recallAlreadyCovered,
-  recallNormalize, recallInSession, orderSkills, skillKey, dedupeSkills,
-  pluginActive, manageNeedsConfirm, manageValidationError, sweepStaleWorkers } = await import(
+const { modelsStatusLines, autosyncGate, shellQuote, autosyncAutomation,
+  automationReconcile, jobWorkerStatus, agentReachArgv, permissionShellCandidates, recallSignature,
+  recallAlreadyCovered, recallNormalize, recallInSession, orderSkills, skillKey,
+  dedupeSkills, pluginActive, manageNeedsConfirm, manageValidationError,
+  sweepStaleWorkers } = await import(
   "../harness/plugin/harness.ts"
 );
 
@@ -164,6 +166,133 @@ describe("autosyncGate", () => {
     assert.equal(state.sessions.size, 200);
     assert.equal(state.sessions.has("ses_0"), false);
     assert.equal(state.sessions.has("ses_new"), true);
+  });
+});
+
+describe("native automation helpers", () => {
+  it("shell-quotes spaces and single quotes", () => {
+    assert.equal(shellQuote("/tmp/plain"), "/tmp/plain");
+    assert.equal(shellQuote("/home/me/My Project"), "'/home/me/My Project'");
+    assert.equal(shellQuote("it's here"), "'it'\\''s here'");
+    assert.equal(shellQuote(""), "''");
+  });
+
+  it("builds the five-minute native autosync shell spec", () => {
+    const spec = autosyncAutomation("/home/me/My Project");
+    assert.equal(spec.name, "harness-autosync");
+    assert.equal(spec.directory, "/home/me/My Project");
+    assert.deepEqual(spec.trigger, { type: "every", every: "5 minutes" });
+    assert.equal(spec.action.type, "shell");
+    assert.match(spec.action.command, /--root '\/home\/me\/My Project'/);
+    assert.match(spec.action.command, /models sync --auto/);
+    assert.match(spec.action.command, /usage ingest --quiet/);
+    assert.equal(spec.timeout, "2 minutes");
+  });
+
+  it("reconciles absent, matching, paused and stale active automations", () => {
+    const spec = autosyncAutomation("/proj");
+    assert.deepEqual(automationReconcile([], spec), { action: "create", deleteIds: [] });
+    const matching = { id: "aut_1", name: spec.name, status: "active", ...spec };
+    assert.deepEqual(automationReconcile([matching], spec), { action: "none", deleteIds: [] });
+    const paused = { id: "aut_2", name: spec.name, status: "paused", ...spec, action: { type: "shell", command: "old" } };
+    assert.deepEqual(automationReconcile([paused], spec), { action: "none", deleteIds: [] });
+    const stale = { id: "aut_3", name: spec.name, status: "active", ...spec, trigger: { type: "every", every: "1 hour" } };
+    assert.deepEqual(automationReconcile([stale], spec), { action: "recreate", deleteIds: ["aut_3"] });
+    const other = { ...spec, id: "aut_4", name: "user-timer", status: "active" };
+    assert.deepEqual(automationReconcile([other], spec), { action: "create", deleteIds: [] });
+  });
+});
+
+describe("native job status mapping", () => {
+  it("maps terminal and running statuses, ignores the rest", () => {
+    assert.equal(jobWorkerStatus("completed"), "done");
+    assert.equal(jobWorkerStatus("error"), "error");
+    assert.equal(jobWorkerStatus("cancelled"), "error");
+    assert.equal(jobWorkerStatus("running"), "running");
+    assert.equal(jobWorkerStatus("queued"), "");
+    assert.equal(jobWorkerStatus(""), "");
+  });
+});
+
+describe("permission review candidates", () => {
+  it("accepts only simple shell commands on an ask decision", () => {
+    assert.deepEqual(
+      permissionShellCandidates("shell", "ask", ["HARNESS_MOCK=1 python -m pytest -q", "nl -ba README.md"]),
+      ["HARNESS_MOCK=1 python -m pytest -q", "nl -ba README.md"],
+    );
+    assert.equal(permissionShellCandidates("shell", "allow", ["ls"]), null);
+    assert.equal(permissionShellCandidates("shell", "deny", ["ls"]), null);
+    assert.equal(permissionShellCandidates("edit", "ask", ["ls"]), null);
+  });
+
+  it("leaves composite, redirected or empty resources to the host scanner", () => {
+    for (const r of [
+      "ls && rm -rf /", "cat a > b", "echo $(rm x)",
+      "for f in *; do echo $f; done", "awk '{print $1}' f | sort", "ls (x)",
+    ]) {
+      assert.equal(permissionShellCandidates("shell", "ask", [r]), null, r);
+    }
+    assert.equal(permissionShellCandidates("shell", "ask", []), null);
+    assert.equal(permissionShellCandidates("shell", "ask", [42]), null);
+    assert.equal(permissionShellCandidates("shell", "ask", ["   "]), null);
+  });
+});
+
+describe("agent_reach read-only argv validation", () => {
+  it("builds argv for channels and version", () => {
+    assert.deepEqual(agentReachArgv({ action: "channels" }), { ok: true, argv: ["agent-reach", "channels"] });
+    assert.deepEqual(agentReachArgv({ action: "version" }), { ok: true, argv: ["agent-reach", "version"] });
+  });
+
+  it("builds argv for read and search without a shell", () => {
+    assert.deepEqual(
+      agentReachArgv({ action: "read", url: "https://example.com/path?q=1" }),
+      { ok: true, argv: ["agent-reach", "read", "https://example.com/path?q=1"] },
+    );
+    assert.deepEqual(
+      agentReachArgv({ action: "read", url: "http://example.com/a b" }),
+      { ok: true, argv: ["agent-reach", "read", "http://example.com/a b"] },
+    );
+    assert.deepEqual(
+      agentReachArgv({ action: "search", channel: "reddit", query: "rust async", limit: 5 }),
+      { ok: true, argv: ["agent-reach", "reddit", "search", "rust async", "--limit", "5"] },
+    );
+    assert.deepEqual(
+      agentReachArgv({ action: "search", channel: "hacker-news", query: "sqlite" }),
+      { ok: true, argv: ["agent-reach", "hacker-news", "search", "sqlite"] },
+    );
+  });
+
+  it("rejects invalid URLs, channels, queries and limits", () => {
+    for (const url of ["", "   ", "ftp://example.com/x", "file:///etc/passwd",
+      "javascript:alert(1)", "not a url", "-https://example.com", " -https://example.com"]) {
+      assert.equal(agentReachArgv({ action: "read", url }).ok, false, url);
+    }
+    assert.equal(agentReachArgv({ action: "read", url: 123 }).ok, false);
+    assert.equal(agentReachArgv({ action: "read" }).ok, false);
+
+    for (const channel of ["", "Reddit", "reddit/top", "-reddit", "9gag", "a_b", "reddit search"]) {
+      assert.equal(agentReachArgv({ action: "search", channel, query: "x" }).ok, false, channel);
+    }
+    assert.equal(agentReachArgv({ action: "search", channel: 42, query: "x" }).ok, false);
+    for (const query of ["", "   ", "-flag", " -flag", "line\nbreak", 12]) {
+      assert.equal(agentReachArgv({ action: "search", channel: "reddit", query }).ok, false, String(query));
+    }
+    for (const limit of [0, 21, -1, 1.5, "5", NaN, Infinity, null]) {
+      assert.equal(agentReachArgv({ action: "search", channel: "reddit", query: "x", limit }).ok, false, String(limit));
+    }
+    assert.equal(agentReachArgv({ action: "search", channel: "reddit", query: "x", limit: 1 }).ok, true);
+    assert.equal(agentReachArgv({ action: "search", channel: "reddit", query: "x", limit: 20 }).ok, true);
+  });
+
+  it("only permits read-only actions and rejects flag-like values", () => {
+    for (const action of ["setup", "add", "remove", "login", "logout", "update", "configure",
+      "uninstall", "browser", "skill", "check", "install", "-version", ""]) {
+      assert.equal(agentReachArgv({ action }).ok, false, action);
+    }
+    assert.equal(agentReachArgv({ action: 1 }).ok, false);
+    assert.equal(agentReachArgv(null).ok, false);
+    assert.equal(agentReachArgv([]).ok, false);
   });
 });
 

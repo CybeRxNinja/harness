@@ -73,7 +73,9 @@ All five are registered through the v2 plugin context from `setup(ctx)`:
 2. **Native tools** — `ctx.tool.transform` adds
    `skills_list`/`skill_view`/`memory_recall`, `models_status`, `pipeline`,
    `risk_check`,
-   `secret_exec`, `manage` (MCP servers, plugins, agents, skills),
+   `secret_exec`, `agent_reach` (optional read-only Agent-Reach CLI wrapper;
+   native `websearch`/`webfetch` stay first — `docs/agent-reach.md`), `manage`
+   (MCP servers, plugins, agents, skills),
    plus `todowrite`/`todoread` as *direct* tools (`options:
    { codemode: false }`; the v2 default is Code-Mode-only, where a by-name call
    fails with "No tool named … is currently available"). They read local disk +
@@ -97,6 +99,41 @@ The loader only accepts a default-exported object with a string `id` plus an
 nothing — any other returned value is called as a cleanup function and kills
 plugin activation. The file therefore has no imports and returns nothing; see
 `harness/plugin/README.md` for the full contract.
+
+## Native opencode v2.6.7 integration
+
+- **Autosync automation.** When `ctx.experimental.automation` exposes `create`,
+  `list` and `delete`, `setup` reconciles one plugin-owned automation named
+  `harness-autosync` for the project (`list({directory})`). Its trigger is
+  `{type: "every", every: "5 minutes"}` and its shell action runs the same
+  `models sync --auto` then `usage ingest --quiet` invocation as the old
+  context hook, with the project path shell-quoted and a `2 minutes` timeout.
+  A missing automation is created; a matching automation or a user-paused /
+  finished one is left untouched; only a stale **active** harness automation is
+  deleted and recreated. If opencode disables automations (`automations: false`)
+  or creation fails, the plugin logs it and does **not** fall back to the
+  context hook. On hosts without that API, the session `context` hook keeps the
+  old `kickAutosync` fallback (gated once per session id or five minutes).
+- **Goal mode is a native command.** `/goal <objective> | pause | resume |
+  clear` is opencode v2.6.7's own built-in GoalPlugin command; harness neither
+  registers nor replaces it.
+- **Shell permission review.** When `ctx.permission.hook` exists (v2.6.7+),
+  the plugin registers an `evaluate` hook. For an `ask` on one or more simple
+  shell commands (no operators, redirects, substitutions or grouping), each
+  command is classified by `python3 -P -m harness --root <dir> risk check <cmd>
+  --kind shell --json` (results cached per process). Only `risk: safe` with
+  `ask: false` upgrades the decision to `allow`; explicit deny never reaches
+  the hook, and compound/dangerous/unknown commands or a classifier failure
+  stay `ask`. Hosts without the API keep the generated allowlist unchanged.
+- **Native background job observation.** When `ctx.event.subscribe` exists, the
+  plugin subscribes to `experimental.job.updated` with an `AbortController`
+  signal. Subagent `Job.Info` updates (`completed`→`done`,
+  `error`/`cancelled`→`error`, `running`→`running`) update the harness
+  `workers` row by `child = childSessionID`. A terminal event that arrives
+  before `execute.after` records the child is kept in a bounded pending map and
+  applied when `workerFinished` sees that child; `workerFinished` then skips
+  the detached `ctx.session.wait` race. Older hosts without the event API keep
+  that fallback.
 
 ## The management tool (`manage`)
 
@@ -264,7 +301,7 @@ install). If your opencode hides the sidebar, the palette has `Show sidebar`
 (`ctrl+x` then `b`). Note opencode puts its own context block at the top of the
 sidebar — ours sits underneath it.
 
-Implementation notes worth keeping (all probed on the opencode 2.x line, re-verified against the V2 docs for v2.5.1):
+Implementation notes worth keeping (all probed on the opencode 2.x line, re-verified against the V2 docs for v2.6.7):
 
 - `ctx.keymap.layer` throws `Keymap.Provider is missing` unless called from
   inside a slot's render component, so commands register from the `app` slot.

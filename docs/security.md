@@ -15,14 +15,23 @@ implements.
 native tools are not shell calls and are not covered by `permission.bash`.
 
 - `bash_permission_map()` starts from **`"*": "ask"`**. Only the narrow
-  read-only/test allowlist (`ls`, `cat`, `grep`, `git status|diff|log`, `pytest`,
-  `python -m pytest`, `ruff`, `mypy`, `harness doctor`, …) is allowed without
-  a prompt. Unknown commands ask.
+  read-only/test allowlist (`ls`, `cat`, `grep`, `nl`, `diff`, `cd`,
+  `git status|diff|log|ls-files`, `pytest`, `python -m pytest`, `ruff`, `mypy`,
+  `harness doctor`, read-only `agent-reach`, …) is allowed without a prompt.
+  Unknown commands ask. No implicit `read * -> allow` rule is rendered into
+  agent files: opencode's base policy asks for `.env` reads, and an agent rule
+  emitted after it would override that guard.
 - The broad interpreter/wrapper allows (`python`, `python3`, `node`, `bun`,
   `pnpm`, `env`, `bash`, `sh`) were removed. Destructive rules and wrapper/flag
   forms are written last (opencode matches last-match-wins), so
   `git -C . push`, `find . -delete`, `bash -c`, `sh -c`, `python -c`,
   `python3 -c`, `node -e`, `bun -e`, `env …` and `xargs …` ask.
+- The plugin's `ctx.permission.hook("evaluate")` (opencode v2.6.7+) settles
+  **ask** decisions on single simple shell commands with the same `risk.py`
+  classifier: read-only commands missing from the map and env-prefixed forms
+  such as `FOO=1 git status` or `HARNESS_MOCK=1 python -m pytest` run without a
+  prompt. Explicit deny never reaches the hook, compound/dangerous/unknown
+  commands stay ask, and a classifier error fails closed.
 - Agents whose bundled definition marks them read-only get `edit: deny`; the
   bundled definitions set `external_directory: ask` on all but `plan`. `bash`
   stays an ask-map rather than `deny` so opencode still advertises its `shell`
@@ -125,7 +134,10 @@ These are limits of the current shape, not hidden guarantees:
   assignments/identifiers and known vault values, and fails closed on its own
   error; it is not a proof that no secret-shaped text can ever pass. Do not
   paste secrets into prompts or logs.
-- **The classifier is advisory for opencode's shell.** The generated permission
-  map is what makes unknown/compound/wrapped commands ask; `risk_check` gives
-  the model and owner a verdict/reason but does not itself execute or veto a
-  host shell request.
+- **The classifier now reviews simple shell asks.** The generated permission
+  map makes unknown/compound/wrapped commands ask; the `permission.evaluate`
+  hook can settle simple-command asks with the same classifier, but commands
+  with shell operators or scanner failures stay with opencode's prompt. A
+  saved "Allow always" pattern cannot match an env-prefixed resource in
+  opencode v2.6.7 (the host strips the assignment from the saved pattern but
+  not from the checked resource), which is why the hook classifies those.

@@ -162,6 +162,12 @@ def run(root: Path, verbose: bool = False) -> dict:
             c["opencode_version"] = "unknown"
     else:
         c["opencode_version"] = "missing"
+    c["agent_reach"] = (
+        "installed (optional internet search; see docs/agent-reach.md)"
+        if shutil.which("agent-reach") else
+        "not installed (optional; native websearch/webfetch work without it; "
+        "see docs/agent-reach.md)"
+    )
     # LSP: what opencode's OWN config will do — read from opencode.json (the
     # file the merge writes), NOT harness's config layers, which know nothing
     # about it. harness merges `lsp: true` only when the key is absent; an

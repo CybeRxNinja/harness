@@ -67,6 +67,9 @@ def _render_perms(perm: dict | None) -> list[str]:
         perm = dict(perm)
         perm["bash"] = _risk.bash_permission_map()
     out = ["permissions:"]
+    # No implicit read/glob/grep allows here: opencode prepends its own base
+    # policy (including `read *.env -> ask`) before agent rules, so a later
+    # `read * -> allow` from this file would override that guard.
     for action, effect in perm.items():
         if action == "bash" and isinstance(effect, dict):
             for resource, e in effect.items():
@@ -76,6 +79,7 @@ def _render_perms(perm: dict | None) -> list[str]:
         if isinstance(effect, str) and mapped in {
             "edit", "read", "glob", "grep", "webfetch", "websearch",
             "external_directory", "subagent", "shell", "skill",
+            "question", "write", "patch",
         }:
             out.append(f"  - {{action: \"{mapped}\", resource: \"*\", effect: \"{effect}\"}}")
     return out or []

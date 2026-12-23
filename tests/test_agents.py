@@ -95,6 +95,26 @@ def test_orchestrator_plans_waves_and_sizes_verification():
     assert "todowrite" in orch
 
 
+def test_orchestrator_prompt_documents_goal_mode():
+    data = json.loads((ROOT / "harness" / "harness-opencode.json").read_text())
+    orch = data["agent"]["orchestrator"]["prompt"]
+    assert "GOAL MODE" in orch
+    assert "/goal <objective>" in orch
+    assert "slash command, not a tool" in orch
+    assert "triage → plan → build → verify → report" in orch
+    assert "pause/stop/time limits" in orch
+    assert "out-of-scope" in orch
+    assert "normal report" in orch
+    assert "do not claim goal mode is active unless `/goal` was started" in orch
+
+
+def test_plan_agent_has_read_only_permission_boundaries():
+    data = json.loads((ROOT / "harness" / "harness-opencode.json").read_text())
+    plan = data["agent"]["plan"]["permission"]
+    assert plan["edit"] == "deny"
+    assert plan["external_directory"] == "ask"
+
+
 def test_harness_writes_no_version_key_anywhere():
     root = Path(__file__).resolve().parent.parent
     bundled = (root / "harness" / "harness-opencode.json").read_text()

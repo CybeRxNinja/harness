@@ -133,14 +133,28 @@ WRITE_KINDS = ("write", "edit", "patch", "create", "append", "config_set")
 SAFE_BASH_PREFIXES = (
     "ls", "pwd", "cat", "head", "tail", "wc", "echo", "which", "type",
     "grep", "rg", "find", "fd", "tree", "stat", "file", "du", "df",
+    "nl", "cut", "tr", "diff", "strings", "basename", "dirname", "readlink",
+    "realpath", "sha256sum", "md5sum", "ps", "ss", "id", "uname", "jq",
+    "cd", "true", "false", "test", "[", "command -v", "command -V",
     "git status", "git diff", "git log", "git show", "git branch", "git remote",
-    "git blame", "git stash list", "git rev-parse",
-    "pytest", "python -m pytest", "python -m unittest", "cargo test",
+    "git blame", "git stash list", "git rev-parse", "git ls-files", "git grep",
+    "git describe", "git show-ref", "git rev-list", "git cat-file",
+    "pytest", "python -m pytest", "python3 -m pytest",
+    "python -m unittest", "python3 -m unittest", "cargo test",
+    "HARNESS_MOCK=1 python -m pytest", "HARNESS_MOCK=1 python3 -m pytest",
+    "node --test",
     "npm test", "npm run test", "pnpm test", "bun test", "go test", "make test",
     "ruff", "flake8", "mypy", "tsc", "eslint", "pyright", "black --check",
-    "python -m harness doctor", "harness doctor", "harness plan next",
-    "opencode --version", "git fetch", "git ls-remote", "env", "date", "whoami",
+    "python -m harness doctor", "harness doctor", "harness plan",
+    "harness memory search", "harness skills list",
+    "agent-reach channels", "agent-reach version", "agent-reach read",
+    "opencode --version", "git fetch", "git ls-remote", "date", "whoami",
 )
+
+# Leading `NAME=value` assignments are stripped only for the safe-prefix
+# check (the destructive rules still scan the whole command first), so
+# `FOO=1 git status` is read-only while `FOO=1 rm -rf x` stays destructive.
+_ENV_ASSIGN_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)+")
 
 
 def _matches(text: str, rules: tuple[tuple[str, str], ...]) -> tuple[str, str] | None:
@@ -164,6 +178,7 @@ def is_safe_bash(cmd: str) -> bool:
     if _matches(text, DESTRUCTIVE_RULES):
         return False
     head = text.split("&&")[0].split("|")[0].split(";")[0].strip()
+    head = _ENV_ASSIGN_RE.sub("", head)
     return any(head == p or head.startswith(p + " ") for p in SAFE_BASH_PREFIXES)
 
 
@@ -336,10 +351,18 @@ _SAFE_BASH_LIST = (
     # code (`python -c ...`, `node -e ...`, `bash -c ...`), so they stay
     # behind the ask catch-all.
     "pytest", "python -m pytest", "python3 -m pytest",
+    "HARNESS_MOCK=1 python -m pytest", "HARNESS_MOCK=1 python3 -m pytest",
+    "node --test",
     "python -m unittest", "python3 -m unittest",
     "ruff", "flake8", "mypy", "pyright", "tsc", "eslint",
     "npm test", "pnpm test", "cargo test", "go test", "make test",
     "harness doctor", "harness plan", "harness memory search", "harness skills list",
+    "agent-reach channels", "agent-reach version", "agent-reach read",
+    "nl", "cut", "tr", "diff", "strings", "basename", "dirname", "readlink",
+    "realpath", "sha256sum", "md5sum", "ps", "ss", "id", "uname", "jq",
+    "cd", "true", "false", "test", "[", "command -v", "command -V",
+    "git ls-files", "git grep", "git describe", "git show-ref", "git rev-list",
+    "git cat-file",
     "opencode --version", "which", "echo", "du", "df", "stat", "date",
     "tree", "file", "whoami",
 )

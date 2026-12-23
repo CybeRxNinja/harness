@@ -18,7 +18,7 @@ TUI's Plugins panel filters on) only when a `tui` entrypoint exists. A bare
 Release assets must therefore include **both** `server.ts` and `tui.tsx`; see
 `.github/workflows/release.yml`.
 
-## Loader contract (verified against the opencode 2.x line, V2 docs v2.5.1)
+## Loader contract (verified against the opencode 2.x line, V2 docs v2.6.7)
 
 `PluginModule.load` decodes the module and requires a default-exported **object**
 with a string `id` plus either an `effect` or a `setup` function. Two traps:
@@ -42,9 +42,14 @@ v2. Everything is registered through `ctx`:
 | output condensing | `ctx.tool.hook("execute.after", fn)` |
 | compaction brief | `ctx.session.hook("compaction", fn)` → append to `event.system` |
 | temp confinement | `setup()` points `TMPDIR`/`TMP`/`TEMP` at `<project>/.opencode/temp`; the `execute.before` hook rewrites a hardcoded `/tmp` or `/var/tmp` path in a `shell` input to that dir (the tool runs the same object the hook received) |
+| native autosync | `ctx.experimental.automation.list({directory})` + `create`/`delete` reconcile one project automation named `harness-autosync` (`every: "5 minutes"`, shell action `models sync --auto; usage ingest --quiet` with shell-quoted `--root`, `timeout: "2 minutes"`); matching or user-paused automations stay untouched, only a stale active one is recreated; `automations: false` or a failed create logs and does not fall back; absent API keeps the context-hook `kickAutosync` fallback |
+| native jobs | `ctx.event.subscribe({types: ["experimental.job.updated"], signal})` maps `Job.Info` statuses into the `workers` table by `child = childSessionID`; terminal events beating `execute.after` wait in a bounded pending map; absent API keeps the detached `ctx.session.wait` fallback |
+| shell permission review | `ctx.permission.hook("evaluate", fn)` upgrades an `ask` on simple shell commands to `allow` only when `python3 -P -m harness --root <dir> risk check <cmd> --kind shell --json` reports `risk: safe` and `ask: false`; env-prefixed forms are classified the same way (`FOO=1 git status`); explicit deny never reaches the hook, compound resources and classifier failures stay ask, verdicts are cached (max 500); absent API logs and keeps the generated map |
 
 Registered tools: `skills_list`, `skill_view`, `memory_recall`, `models_status`,
-`pipeline`, `risk_check`, `secret_exec`, `manage`, `todowrite`, `todoread`.
+`pipeline`, `risk_check`, `secret_exec`, `manage`, `todowrite`, `todoread`,
+`agent_reach` (optional, read-only external Agent-Reach CLI wrapper; native
+`websearch`/`webfetch` stay first; see `docs/agent-reach.md`).
 `manage` drives the same deterministic CLI the shell uses — `area: mcp`
 (`list|add|remove|prune`), `plugin` (`status|path|install|uninstall`), `agents`
 (`list|status|install|uninstall`), `skills` (`list|remove`) — with no model call
@@ -64,8 +69,11 @@ foreign database and never fails the tool call (see `mirrorOpencodeTodos`).
 active session, and a todo tool with no session answers instead of writing.
 Subagents are background-first in opencode 2.3: `execute.after` on a `subagent`
 call records the returned child `sessionID` and keeps the worker row `running`
-until `ctx.session.wait` reports that child idle, so the Workers row never says
-`done` while a child is still working.
+until `experimental.job.updated` (v2.6.7+ native events) or the fallback
+`ctx.session.wait` reports that child terminal, so the Workers row never says
+`done` while a child is still working. Goal mode is a native opencode v2.6.7
+command (`/goal <objective> | pause | resume | clear`) provided by opencode's
+own GoalPlugin, not by this plugin.
 
 `input` is a JSON Schema; `execute(input, tool)` returns `{ content }`. Set
 `options.codemode: false` or the tool is Code-Mode-only (reachable as
@@ -109,7 +117,7 @@ The env key comes from the assignment that created the placeholder
 denied. Disable with `"secrets": {"exec_enabled": false}` in
 `~/.harness/harness.jsonc` (user config only).
 
-## TUI contract (tui.tsx, probed against the opencode 2.x line, V2 docs v2.5.1)
+## TUI contract (tui.tsx, probed against the opencode 2.x line, V2 docs v2.6.7)
 
 | target | what harness contributes |
 | --- | --- |

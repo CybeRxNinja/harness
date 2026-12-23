@@ -99,6 +99,23 @@ def test_doctor_reports_the_opencode_version_and_lsp_state(tmp_path, monkeypatch
     assert c["lsp"].startswith("disabled (your config)"), c["lsp"]
 
 
+def test_doctor_reports_optional_agent_reach_as_informational(tmp_path, monkeypatch):
+    import harness.doctor as D
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    real_which = D.shutil.which
+    monkeypatch.setattr(D.shutil, "which",
+                        lambda name: "/usr/bin/agent-reach" if name == "agent-reach" else real_which(name))
+    out = D.run(tmp_path)
+    assert "installed" in out["checks"]["agent_reach"]
+    assert "docs/agent-reach.md" in out["checks"]["agent_reach"]
+
+    monkeypatch.setattr(D.shutil, "which",
+                        lambda name: None if name == "agent-reach" else real_which(name))
+    out2 = D.run(tmp_path)
+    assert "not installed" in out2["checks"]["agent_reach"]
+    assert "docs/agent-reach.md" in out2["checks"]["agent_reach"]
+
+
 def test_doctor_reports_an_installed_plugin_as_ok(tmp_path, monkeypatch):
     cfg = tmp_path / "cfg"
     d = cfg / "opencode" / "plugins" / "harness"

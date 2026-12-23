@@ -10,6 +10,7 @@ from harness.agents import (
     bundled_agents,
     expected_agent_files,
     install_managed_agents,
+    render_agent,
     status,
     uninstall_managed_agents,
 )
@@ -30,6 +31,9 @@ def test_agent_files_are_native_markdown_and_namespaced(tmp_path, monkeypatch):
     assert re.search(r'action: "shell", resource: "git push \*", effect: "ask"', text)
     ask_text = (agents_dir() / "harness-ask.md").read_text()
     assert re.search(r'action: "subagent", resource: "\*", effect: "deny"', ask_text)
+    plan_text = (agents_dir() / "harness-plan.md").read_text()
+    assert re.search(r'action: "edit", resource: "\*", effect: "deny"', plan_text)
+    assert re.search(r'action: "external_directory", resource: "\*", effect: "ask"', plan_text)
     assert "You are the ORCHESTRATOR." in text
 
 
@@ -103,6 +107,27 @@ def test_bundled_json_has_no_model_pins_or_deprecated_tools():
         assert isinstance(perms, dict), name
         bash = perms.get("bash")
         assert bash != "deny", name
+
+
+def test_rendered_permissions_map_v2_actions_without_overriding_env_guard():
+    # opencode prepends its base policy (including `read *.env -> ask`) before
+    # agent rules; an implicit `read * -> allow` here would override that guard.
+    for path, content in expected_agent_files().items():
+        head = content.split("---", 2)[1]
+        for line in head.splitlines():
+            if not line.strip().startswith("- {action:"):
+                continue
+            assert not re.search(r'action: "(read|glob|grep)", resource: "\*", effect: "allow"', line), (path.name, line)
+    rendered = render_agent("probe", {"permission": {
+        "question": "allow", "write": "allow", "patch": "deny",
+    }})
+    head = rendered.split("---", 2)[1]
+    assert '  - {action: "question", resource: "*", effect: "allow"}' in head
+    assert '  - {action: "write", resource: "*", effect: "allow"}' in head
+    assert '  - {action: "patch", resource: "*", effect: "deny"}' in head
+    # JSON shorthand still maps task -> subagent.
+    shorthand = render_agent("probe", {"permission": {"task": "deny"}})
+    assert '  - {action: "subagent", resource: "*", effect: "deny"}' in shorthand
 
 
 def test_agent_files_never_pin_a_model(tmp_path, monkeypatch):

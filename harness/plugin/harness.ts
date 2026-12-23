@@ -1,7 +1,7 @@
 // Harness plugin for STOCK opencode v2. Installed by `harness plugin install`
 // into ~/.config/opencode/plugins/ (auto-discovered, no config entry needed).
 //
-// Loader contract (probed on the opencode 2.x line, re-verified against the V2 docs for v2.5.1; PluginModule.load + PluginSupervisor):
+// Loader contract (probed on the opencode 2.x line, re-verified against the V2 docs for v2.6.7; PluginModule.load + PluginSupervisor):
 //   * The default export must be an object shaped { id, setup } (or
 //     { id, effect }); anything else fails the load with
 //     "Plugin must export a default definition with an id and an effect or
@@ -1232,6 +1232,124 @@ function kickAutosync(directory: string, sessionID: string): void {
   }
 }
 
+/** POSIX single-quote a shell word (keeps safe words readable). */
+export function shellQuote(value: string): string {
+  const s = String(value ?? "")
+  if (s === "") return "''"
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s
+  return "'" + s.replace(/'/g, "'\\''") + "'"
+}
+
+const AUTOSYNC_AUTOMATION_NAME = "harness-autosync"
+const AUTOSYNC_EVERY = "5 minutes"
+const AUTOSYNC_TIMEOUT = "2 minutes"
+
+/**
+ * Native opencode v2.6.7+ automation spec: one shell action every five minutes
+ * running the same refresh kickAutosync used, bounded by the native timeout.
+ */
+export function autosyncAutomation(directory: string): Rec {
+  const base = `python3 -P -m harness --root ${shellQuote(directory)}`
+  return {
+    directory,
+    name: AUTOSYNC_AUTOMATION_NAME,
+    trigger: { type: "every", every: AUTOSYNC_EVERY },
+    action: {
+      type: "shell",
+      command: `${base} models sync --auto; ${base} usage ingest --quiet`,
+    },
+    timeout: AUTOSYNC_TIMEOUT,
+  }
+}
+
+/**
+ * Decide what setup must do with the project's existing automations:
+ * - absent -> create one
+ * - matching or user-paused/done -> leave untouched
+ * - stale ACTIVE harness automation -> delete it and recreate
+ */
+export function automationReconcile(
+  existing: Rec[] | null | undefined,
+  spec: Rec
+): { action: "none" | "create" | "recreate"; deleteIds: string[] } {
+  const list = Array.isArray(existing) ? existing : []
+  const wantTrigger = spec?.trigger ?? {}
+  const wantAction = spec?.action ?? {}
+  const matches = (a: Rec): boolean => {
+    const trigger = a?.trigger ?? {}
+    const action = a?.action ?? {}
+    return (
+      String(trigger.type ?? "") === String(wantTrigger.type ?? "") &&
+      String(trigger.every ?? "") === String(wantTrigger.every ?? "") &&
+      String(action.type ?? "") === String(wantAction.type ?? "") &&
+      String(action.command ?? "") === String(wantAction.command ?? "") &&
+      String(a?.timeout ?? "") === String(spec?.timeout ?? "")
+    )
+  }
+  const name = String(spec?.name ?? AUTOSYNC_AUTOMATION_NAME)
+  const ours = list.filter((a) => a && String(a.name ?? "") === name)
+  if (!ours.length) return { action: "create", deleteIds: [] }
+  if (ours.some(matches)) return { action: "none", deleteIds: [] }
+  const staleActive = ours.filter((a) => String(a?.status ?? "") === "active")
+  const ids = staleActive.map((a) => String(a?.id ?? "")).filter(Boolean)
+  if (ids.length) return { action: "recreate", deleteIds: ids }
+  return { action: "none", deleteIds: [] }
+}
+
+function asAutomations(listed: any): Rec[] {
+  for (const c of [listed, listed?.data, listed?.items, listed?.automations]) {
+    if (Array.isArray(c)) return c
+    for (const inner of [c?.data, c?.items, c?.automations]) {
+      if (Array.isArray(inner)) return inner
+    }
+  }
+  return []
+}
+
+async function automationsDisabled(ctx: Rec): Promise<boolean> {
+  try {
+    if (ctx?.options && typeof ctx.options === "object" && ctx.options.automations === false) return true
+    const cfg = ctx?.config
+    if (!cfg) return false
+    const got = typeof cfg.get === "function" ? await cfg.get() : cfg
+    if (!got || typeof got !== "object") return false
+    if (got.automations === false) return true
+    if (got.data && typeof got.data === "object" && got.data.automations === false) return true
+    if (got.info && typeof got.info === "object" && got.info.automations === false) return true
+    return false
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Reconcile the plugin-owned `harness-autosync` automation through the native
+ * experimental.automation API. Failures are logged and never trigger the old
+ * context-hook fallback (the native API is present, so the host owns the timer).
+ */
+async function ensureNativeAutomations(ctx: Rec, directory: string, log: (m: string) => void): Promise<void> {
+  try {
+    if (await automationsDisabled(ctx)) {
+      log("native autosync disabled (automations: false); context-hook fallback stays off")
+      return
+    }
+    const api = ctx.experimental.automation
+    const existing = asAutomations(await api.list({ directory }))
+    const spec = autosyncAutomation(directory)
+    const plan = automationReconcile(existing, spec)
+    if (plan.action === "none") return
+    if (plan.action === "recreate") {
+      for (const id of plan.deleteIds) {
+        await api.delete({ automationID: id })
+      }
+    }
+    await api.create(spec)
+    log(`native autosync ${plan.action === "recreate" ? "recreated" : "created"} (${AUTOSYNC_AUTOMATION_NAME})`)
+  } catch (e) {
+    log(`native autosync setup failed: ${short(e)}`)
+  }
+}
+
 /**
  * The automatic half of skill routing. The host advertises every skill's
  * description at every model step, but a few pack imports push that list past
@@ -2209,9 +2327,11 @@ async function recallFacts(query: string, projectDir: string,
 // There is NO post-turn hook in opencode 2.x to hang this on. Evidence: the
 // server binary's hook-name literals are compaction|context|generate|title|
 // model.request|http.request|http.response|execute.before|after|sdk|language
-// (+ experimental.ws.handshake) — none fires after a turn carrying its text —
-// and ctx.event.subscribe needs the Effect runtime this import-free file
-// cannot use. The session "context" hook is the closest automatic point: it
+// (+ experimental.ws.handshake) — none fires after a turn carrying its text.
+// v2.6.7's EventContext (ctx.event.subscribe) is an async event stream used
+// below for experimental.job.updated background status, not a per-session turn
+// hook carrying the assistant message text this needs. The session "context"
+// hook is the closest automatic point: it
 // fires before each generation with the full message history ({sessionID,
 // agent, messages} — the same payload the plan-mode plugin splices reminders
 // into), so the previous assistant message is always visible. Two honest
@@ -3358,6 +3478,132 @@ async function recordSkillUse(projectDir: string, sessionID: string, name: unkno
   }
 }
 
+// ---------------------------------------------------------------------------
+// 7b. Native background job observation (opencode v2.6.7+):
+//     ctx.event.subscribe({types:["experimental.job.updated"], signal}) yields
+//     Job.Info updates. A subagent job carries childSessionID, the same id the
+//     workers table stores in `child`, so terminal updates finish the row
+//     directly and workerFinished no longer needs the detached ctx.session.wait
+//     race. Older hosts (no ctx.event) keep that fallback unchanged.
+// ---------------------------------------------------------------------------
+let NATIVE_JOBS_ACTIVE = false
+const PENDING_JOBS_MAX = 500
+const pendingJobs = new Map<string, string>()
+
+/** Map a native Job.Status to a workers-row status ("" = ignore). */
+export function jobWorkerStatus(status: string): string {
+  switch (String(status ?? "")) {
+    case "completed":
+      return "done"
+    case "error":
+    case "cancelled":
+      return "error"
+    case "running":
+      return "running"
+    default:
+      return ""
+  }
+}
+
+function rememberPendingJob(child: string, status: string): void {
+  if (!child || (status !== "done" && status !== "error")) return
+  pendingJobs.set(child, status)
+  while (pendingJobs.size > PENDING_JOBS_MAX) {
+    const oldest = pendingJobs.keys().next().value
+    if (oldest === undefined) break
+    pendingJobs.delete(oldest)
+  }
+}
+
+function jobInfoFromEvent(event: Rec): Rec | null {
+  if (!event || typeof event !== "object") return null
+  if (event.type && event.type !== "experimental.job.updated" && !event.kind) return null
+  const info = event?.data?.info ?? event?.payload?.info ?? event?.info ?? (event?.kind ? event : event?.data)
+  if (!info || typeof info !== "object") return null
+  if (info.kind !== undefined && info.kind !== "subagent") return null
+  return info
+}
+
+async function applyJobUpdate(directory: string, event: Rec): Promise<void> {
+  try {
+    const info = jobInfoFromEvent(event)
+    if (!info) return
+    const child = String(info?.childSessionID ?? info?.child ?? "").trim()
+    if (!child) return
+    const status = jobWorkerStatus(String(info?.status ?? ""))
+    if (!status) return
+    const db = await memDb(directory)
+    if (!db) return
+    try {
+      let changes: number | undefined
+      try {
+        const res = db.run(
+          "UPDATE workers SET status=?, updated=? WHERE child=? AND status IN ('queued','running')",
+          status,
+          Math.floor(Date.now() / 1000),
+          child,
+        )
+        if (typeof res?.changes === "number") changes = res.changes
+      } catch {
+        /* table missing or busy */
+      }
+      if (status === "running") return
+      if (changes !== undefined && changes > 0) return
+      let hasRow = false
+      try {
+        hasRow = Boolean((db.query("SELECT 1 AS n FROM workers WHERE child=? LIMIT 1").get(child) as any)?.n)
+      } catch {
+        /* table missing */
+      }
+      // Event-before-execute ordering: no row carries this child yet, so keep
+      // the terminal result for workerFinished to apply when it records it.
+      if (!hasRow) rememberPendingJob(child, status)
+    } finally {
+      try {
+        db.close()
+      } catch {
+        /* already closed */
+      }
+    }
+  } catch {
+    /* one job event never breaks the listener */
+  }
+}
+
+function subscribeNativeJobs(ctx: Rec, directory: string, log: (m: string) => void): boolean {
+  try {
+    if (typeof ctx?.event?.subscribe !== "function") return false
+    const controller = new AbortController()
+    const stream = ctx.event.subscribe({
+      types: ["experimental.job.updated"],
+      signal: controller.signal,
+    })
+    const consume = async (iterable: any): Promise<void> => {
+      if (!iterable) return
+      const resolved = typeof iterable.then === "function" ? await iterable : iterable
+      if (!resolved) return
+      if (
+        typeof resolved[Symbol.asyncIterator] !== "function" &&
+        typeof resolved[Symbol.iterator] !== "function"
+      ) return
+      for await (const event of resolved) {
+        try {
+          await applyJobUpdate(directory, event)
+        } catch {
+          /* one bad event never kills the stream */
+        }
+      }
+    }
+    void consume(stream).catch((e: unknown) => {
+      log(`native job subscription ended: ${short(e)}`)
+    })
+    return true
+  } catch (e) {
+    log(`native job subscription failed: ${short(e)}`)
+    return false
+  }
+}
+
 /**
  * Retire worker rows an aborted call left behind. execute.after (which flips
  * queued→done/error) never fires on abort/server-restart, so without this a
@@ -3518,11 +3764,13 @@ async function workerFinished(ctx: Rec, projectDir: string, event: Rec): Promise
     const failed = event?.status === "error"
     // v2.3 subagents are background: the call returns at once, the child keeps
     // working, and its report arrives later. Keep the row running against the
-    // child session until that report lands (ctx.session.wait), else the panel
-    // would say `done` while the worker is still spending tokens.
+    // child session until that report lands (native job events in v2.6.7, or
+    // the ctx.session.wait fallback on older hosts), else the panel would say
+    // `done` while the worker is still spending tokens.
     const child = failed ? "" : childSessionId(event)
+    const nativeWatch = Boolean(child) && NATIVE_JOBS_ACTIVE
     const canWatch = Boolean(child) && typeof ctx?.session?.wait === "function"
-    if (canWatch) {
+    if (nativeWatch || canWatch) {
       const db = await memDb(projectDir)
       if (db) {
         try {
@@ -3540,6 +3788,17 @@ async function workerFinished(ctx: Rec, projectDir: string, event: Rec): Promise
             /* already closed */
           }
         }
+      }
+      if (nativeWatch) {
+        // A job event can beat execute.after; apply its terminal status now.
+        const pending = pendingJobs.get(child)
+        if (pending) {
+          pendingJobs.delete(child)
+          if (pending === "done" || pending === "error") {
+            await finishWorkerRow(projectDir, id, pending, event)
+          }
+        }
+        return
       }
       // Detached on purpose: awaiting here would turn the background subagent
       // call back into a foreground one and stall the parent's next step.
@@ -3624,6 +3883,8 @@ const MANAGE_CLI_DRY_RUN: Record<string, string[]> = {
 }
 const MANAGE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const MANAGE_CTRL_RE = /[\x00-\x1f\x7f]/
+const AGENT_REACH_CHANNEL_RE = /^[a-z][a-z0-9-]*$/
+const AGENT_REACH_ACTIONS = ["channels", "version", "read", "search"] as const
 
 function manageAreaAction(input: Rec): { area: string; action: string; name: string; command: string; url: string } {
   return {
@@ -3678,6 +3939,96 @@ export function manageValidationError(input: Rec): string {
   return ""
 }
 
+/**
+ * Validate the model-facing `agent_reach` tool input and build the argv for
+ * the optional Agent-Reach CLI without a shell. Only read-only actions are
+ * exposed; management/login/update verbs are never accepted. Rejecting values
+ * that start with '-' stops argv flag smuggling before a process is spawned.
+ */
+export function agentReachArgv(input: Rec): { ok: true; argv: string[] } | { ok: false; error: string } {
+  const fail = (error: string) => ({ ok: false as const, error })
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return fail("agent_reach needs an action object")
+  }
+  const rawAction = input.action
+  if (typeof rawAction !== "string") return fail("agent_reach needs an action")
+  const action = rawAction.trim()
+  if (action.startsWith("-")) return fail("agent_reach: values must not start with '-'")
+  if (!(AGENT_REACH_ACTIONS as readonly string[]).includes(action)) {
+    return fail("agent_reach: only read-only actions channels|version|read|search are allowed")
+  }
+  if (action === "channels") return { ok: true, argv: ["agent-reach", "channels"] }
+  if (action === "version") return { ok: true, argv: ["agent-reach", "version"] }
+  if (action === "read") {
+    if (typeof input.url !== "string") return fail("agent_reach read needs a url")
+    const raw = input.url
+    const url = raw.trim()
+    if (!url) return fail("agent_reach read needs a url")
+    if (raw.startsWith("-") || url.startsWith("-")) {
+      return fail("agent_reach: values must not start with '-'")
+    }
+    if (MANAGE_CTRL_RE.test(url)) return fail("agent_reach: url must not contain control characters")
+    let parsed: URL
+    try {
+      parsed = new URL(url)
+    } catch {
+      return fail("agent_reach read url must be a valid http:// or https:// URL")
+    }
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return fail("agent_reach read url must be a valid http:// or https:// URL")
+    }
+    return { ok: true, argv: ["agent-reach", "read", url] }
+  }
+  // action === "search"
+  if (typeof input.channel !== "string") return fail("agent_reach search needs a channel")
+  const rawChannel = input.channel
+  const channel = rawChannel.trim()
+  if (!channel) return fail("agent_reach search needs a channel")
+  if (rawChannel.startsWith("-") || channel.startsWith("-")) {
+    return fail("agent_reach: values must not start with '-'")
+  }
+  if (!AGENT_REACH_CHANNEL_RE.test(channel)) {
+    return fail("agent_reach: invalid channel (use lowercase letters, digits and hyphens, starting with a letter)")
+  }
+  if (typeof input.query !== "string") return fail("agent_reach search needs a non-empty query")
+  const rawQuery = input.query
+  const query = rawQuery.trim()
+  if (!query) return fail("agent_reach search needs a non-empty query")
+  if (rawQuery.startsWith("-") || query.startsWith("-")) {
+    return fail("agent_reach: values must not start with '-'")
+  }
+  if (MANAGE_CTRL_RE.test(query)) return fail("agent_reach: query must not contain control characters")
+  const argv = ["agent-reach", channel, "search", query]
+  if (input.limit !== undefined) {
+    if (typeof input.limit !== "number" || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 20) {
+      return fail("agent_reach: limit must be an integer from 1 to 20")
+    }
+    argv.push("--limit", String(input.limit))
+  }
+  return { ok: true, argv }
+}
+
+/**
+ * Pure gate for `ctx.permission.hook("evaluate")`: returns the candidate
+ * shell commands only when the host asked for a single simple command per
+ * resource (or several simple commands), else null. Shell operators,
+ * substitutions, redirects and grouping are left to the host's scanner/ask
+ * path; the risk classifier decides only what it can see whole.
+ */
+export function permissionShellCandidates(action: unknown, decision: unknown, resources: unknown): string[] | null {
+  if (action !== "shell" || decision !== "ask") return null
+  if (!Array.isArray(resources) || resources.length === 0) return null
+  const out: string[] = []
+  for (const raw of resources) {
+    if (typeof raw !== "string") return null
+    const cmd = raw.trim()
+    if (!cmd || cmd.length > 2000) return null
+    if (/[;&|`<>(){}\n\r]|\$\(/.test(cmd)) return null
+    out.push(cmd)
+  }
+  return out
+}
+
 const HarnessPlugin = {
   // the loader requires a non-empty string id
   id: "harness",
@@ -3694,6 +4045,27 @@ const HarnessPlugin = {
       log(`inactive (${gate.why}); run \`harness plugin enable\` in ${directory}`)
       return
     }
+
+    // Native side channels (opencode v2.6.7+): experimental.automation owns
+    // the autosync timer, and ctx.event.subscribe observes background Job.Info
+    // updates. Both are feature-detected: an older host keeps the context-hook
+    // autosync and the detached ctx.session.wait worker fallback.
+    let nativeAutomations = false
+    const automationApi = ctx?.experimental?.automation
+    if (
+      typeof automationApi?.create === "function" &&
+      typeof automationApi?.list === "function" &&
+      typeof automationApi?.delete === "function"
+    ) {
+      nativeAutomations = true
+      try {
+        await ensureNativeAutomations(ctx, directory, log)
+      } catch (e) {
+        log(`native autosync failed: ${short(e)}`)
+      }
+    }
+    NATIVE_JOBS_ACTIVE = false
+    if (subscribeNativeJobs(ctx, directory, log)) NATIVE_JOBS_ACTIVE = true
 
     // Secret Broker: load user config, fail-open
     try {
@@ -3747,6 +4119,45 @@ const HarnessPlugin = {
       }
     } catch (e) {
       log(`default agent transform failed: ${short(e)}`)
+    }
+
+    // 1b. Permission review (opencode v2.6.7+): a read-only shell command
+    //     missing from the generated allowlist, or env-prefixed so the
+    //     agent's anchored rule cannot match (`HARNESS_MOCK=1 python -m
+    //     pytest`), still asks. Settle those ask decisions with the same
+    //     risk.py classifier instead: only single simple commands that
+    //     classify as `safe` move to allow. An explicit deny never reaches
+    //     this hook; compound/dangerous/unknown commands stay ask.
+    try {
+      if (typeof ctx?.permission?.hook !== "function") throw new Error("ctx.permission.hook unavailable")
+      const verdicts = new Map<string, boolean>()
+      await ctx.permission.hook("evaluate", async (event: Rec) => {
+        try {
+          if (!event || event.action !== "shell" || event.effect !== "ask") return
+          const cmds = permissionShellCandidates(event.action, event.effect, event.resources)
+          if (!cmds) return
+          for (const cmd of cmds) {
+            let ok = verdicts.get(cmd)
+            if (ok === undefined) {
+              const res = await run(
+                ["python3", "-P", "-m", "harness", "--root", directory,
+                 "risk", "check", cmd, "--kind", "shell", "--json"], undefined, 5000)
+              let parsed: Rec | null = null
+              try { parsed = JSON.parse(res.text) } catch { parsed = null }
+              if (!parsed) return
+              ok = Boolean(res.ok && parsed.risk === "safe" && parsed.ask === false)
+              if (verdicts.size >= 500) verdicts.clear()
+              verdicts.set(cmd, ok)
+            }
+            if (!ok) return
+          }
+          event.effect = "allow"
+        } catch {
+          /* fail closed: an unreviewed decision stays ask */
+        }
+      })
+    } catch (e) {
+      log(`permission hook failed: ${short(e)}`)
     }
 
     // 2. Seed the bundled skills into opencode's skill store so they are
@@ -4240,6 +4651,74 @@ const HarnessPlugin = {
             return { content: rows.map(todoLine).join("\n") }
           },
         })
+
+        // Optional external Agent-Reach CLI: never installed or managed here,
+        // read-only actions only. Native websearch/webfetch remain the first
+        // choice; this fills in platform/login-walled channels the model-facing
+        // wrapper exposes through the owner-run CLI.
+        add({
+          name: "agent_reach",
+          description:
+            "Optional Agent-Reach internet search/read CLI (not installed by harness). Try native " +
+            "websearch/webfetch first; use this only for platforms or login-walled channels it covers. " +
+            "Read-only actions only: channels, version, read (http/https url), or search (channel, " +
+            "query, optional limit 1..20). Never installs, logs in, updates or manages Agent-Reach.",
+          input: {
+            type: "object",
+            properties: {
+              action: {
+                type: "string",
+                enum: ["channels", "version", "read", "search"],
+                description: "Read-only action to run",
+              },
+              url: { type: "string", description: "http:// or https:// URL for action=read" },
+              channel: {
+                type: "string",
+                description: "Agent-Reach channel for action=search (lowercase letters, digits, hyphens)",
+              },
+              query: { type: "string", description: "Non-empty search query for action=search" },
+              limit: { type: "integer", minimum: 1, maximum: 20, description: "Optional result limit (1..20)" },
+            },
+            required: ["action"],
+            additionalProperties: false,
+          },
+          options: direct,
+          execute: async (input: Rec) => {
+            const built = agentReachArgv(input)
+            if (!built.ok) return { content: `agent_reach rejected: ${built.error}` }
+            const res = await run(built.argv, undefined, 30000)
+            const text = String(res.text ?? "").trim()
+            const err = String(res.err ?? "").trim()
+            if (!res.ok && !text && /ENOENT|executable not found|no such file or directory/i.test(err)) {
+              return { content: "optional agent-reach not installed — see docs/agent-reach.md" }
+            }
+            let parsed: Rec | null = null
+            if (text) {
+              try {
+                const candidate = JSON.parse(text)
+                if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) parsed = candidate
+              } catch {
+                parsed = null
+              }
+            }
+            if (parsed) {
+              if (parsed.ok === false || !res.ok) {
+                const reason = parsed.error
+                const detail = typeof reason === "string"
+                  ? reason.trim()
+                  : reason === undefined || reason === null ? "" : JSON.stringify(reason)
+                return {
+                  content: `agent_reach error: ${(detail || "request failed").slice(0, 500)}\n` +
+                    JSON.stringify(parsed, null, 2).slice(0, 3500),
+                }
+              }
+              return { content: JSON.stringify(parsed, null, 2).slice(0, 4000) }
+            }
+            if (res.ok) return { content: (text || "agent_reach: no output").slice(0, 4000) }
+            const detail = (text || err || "request failed").slice(0, 4000)
+            return { content: `agent_reach error: ${detail}` }
+          },
+        })
       })
     } catch (e) {
       log(`tool registration failed: ${short(e)}`)
@@ -4327,10 +4806,12 @@ const HarnessPlugin = {
         } catch {
           /* never break generation */
         }
-        try {
-          kickAutosync(directory, String(event?.sessionID ?? ""))
-        } catch {
-          /* never break generation */
+        if (!nativeAutomations) {
+          try {
+            kickAutosync(directory, String(event?.sessionID ?? ""))
+          } catch {
+            /* never break generation */
+          }
         }
         try {
           await nudgeSkills(ctx, directory, String(event?.sessionID ?? ""), event?.messages, event)
