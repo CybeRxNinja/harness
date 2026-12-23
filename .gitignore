@@ -16,8 +16,12 @@ __pycache__/
 .opencode/**/*.tmp
 .venv/
 /build/
-# stray chat exports, MBs of them at the repo root
+# stray chat/session exports at the repo root
 freebuff-chat-*.md
+/live-sessions/
+/session-*.md
+# pytest cache (pytest writes its own nested .gitignore; keep it explicit here)
+.pytest_cache/
 # anchored: a bare `build/` also ignored harness/data/skills/build/, which
 # silently kept a new skill out of every commit (the two files already there
 # were tracked before the rule existed)
