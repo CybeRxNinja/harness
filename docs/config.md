@@ -119,24 +119,22 @@ harness config set pipeline.max_spawns 4 --scope project
 
 ```yaml
 permissions:
-  - {action: "read", resource: "*", effect: "allow"}
-  - {action: "glob", resource: "*", effect: "allow"}
-  - {action: "grep", resource: "*", effect: "allow"}
+  - {action: "edit", resource: "*", effect: "deny"}            # read-only agents only
+  - {action: "subagent", resource: "*", effect: "deny"}        # specialists: depth 1
   - {action: "webfetch", resource: "*", effect: "allow"}
-  - {action: "websearch", resource: "*", effect: "allow"}
-  - {action: "subagent", resource: "*", effect: "allow"}
   - {action: "external_directory", resource: "*", effect: "ask"}
   - {action: "shell", resource: "*", effect: "ask"}
+  - {action: "shell", resource: "ls", effect: "allow"}
   - {action: "shell", resource: "ls *", effect: "allow"}
-  - {action: "shell", resource: "cat *", effect: "allow"}
-  - {action: "shell", resource: "pytest *", effect: "allow"}
+  - {action: "shell", resource: "git status", effect: "allow"}
   - {action: "shell", resource: "git status *", effect: "allow"}
   - {action: "shell", resource: "rm *", effect: "ask"}
   - {action: "shell", resource: "git push *", effect: "ask"}
-  - {action: "shell", resource: "git -C * push*", effect: "ask"}
 ```
 
-`bash_permission_map()` starts with a strict `"*": "ask"` catch-all. Only the narrow explicit read-only/test allowlist (`ls`, `cat`, `grep`, `git status|diff|log`, `pytest`, `python -m pytest`, `ruff`, `mypy`, `harness doctor`, …) is allowed without a prompt, in both bare and `*` forms. The broad interpreter/wrapper allows (`python`, `python3`, `node`, `bun`, `pnpm`, `env`, `bash`, `sh`) were removed. Destructive rules and wrapper/flag/scratch patterns are written last — opencode evaluates patterns last-match-wins — so an unknown command or a form like `git -C . push`, `find . -delete`, `bash -c`, `node -e`, `env …` or `xargs …` asks the owner. `allow_safe=False` drops even the safe allowlist, leaving the strict ask map for every shell command. `security.shell_allowlist` is accepted but not enforced; the generator never reads it.
+`bash_permission_map()` starts with a strict `"*": "ask"` catch-all and emits 319 rules (170 allow, 149 ask). The allowlist covers read-only inspection (`ls`, `cat`, `head`, `tail`, `wc`, `grep`, `rg`, `nl`, `cut`, `tr`, `diff`, `strings`, `basename`, `dirname`, `readlink`, `realpath`, `sha256sum`, `md5sum`, `ps`, `ss`, `id`, `uname`, `jq`, `cd`, `true`, `false`, `test`, `[`, `command -v`), git reads (`git status|diff|log|show|branch|remote|blame|rev-parse|ls-files|grep|describe|show-ref|rev-list|cat-file`), test/lint runs (`pytest`, `python -m pytest`, `python3 -m pytest`, `python -m unittest`, `pytest`-style project runners, `ruff`, `flake8`, `mypy`, `tsc`, `eslint`, `pyright`), harness read operators (`harness doctor`, `harness plan`, `harness memory search`, `harness skills list`) and read-only `agent-reach` verbs (`channels`, `version`, `read`). No implicit `read`/`glob`/`grep` allow is emitted into agent files: opencode's base policy asks for `.env` reads, and an agent-level allow emitted after it would override that guard. The broad interpreter/wrapper allows (`python`, `python3`, `node`, `bun`, `pnpm`, `env`, `bash`, `sh`) were removed. Leading `NAME=value` env assignments are stripped before the safe check (`FOO=1 git status`), while `env …` remains an ask wrapper. Destructive rules and wrapper/flag/scratch patterns are written last — opencode evaluates patterns last-match-wins — so an unknown command or a form like `git -C . push`, `find . -delete`, `bash -c`, `python -c`, `node -e`, `env …` or `xargs …` asks the owner. `allow_safe=False` drops even the safe allowlist, leaving the strict ask map for every shell command. `security.shell_allowlist` is accepted but not enforced; the generator never reads it.
+
+On opencode v2.6.7+, the plugin also registers `ctx.permission.hook("evaluate")`. For an **ask** on one or more simple single shell commands (no operators, redirects, substitutions or grouping), each command is classified by `python3 -P -m harness --root <dir> risk check <cmd> --kind shell --json` (cached per process, 5 s budget). Only `risk: safe` with `ask: false` upgrades the decision to `allow`; explicit deny never reaches the hook, compound/dangerous/unknown commands and classifier failures stay ask, and hosts without the API keep the generated map alone.
 
 `deny` floors survive auto-approve by design — `edit: deny` on the read-only agents stays denied instead of becoming a question a "yes" could unlock. `bash` remains an ask-map rather than `deny` so opencode still advertises its `shell` tool (a provider requirement), while the map decides what actually prompts. Only the managed `harness-*.md` files are written; the user's own agent files and `opencode.json` are never modified.
 

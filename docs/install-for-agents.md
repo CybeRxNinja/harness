@@ -9,7 +9,7 @@ output verbatim — never summarize away an error.
 | check | command | pass condition |
 | --- | --- | --- |
 | Python | `python3 --version` | `>= 3.11` (`pyproject.toml: requires-python = ">=3.11"`) |
-| opencode | `opencode --version` | stock opencode **2.x** — the v2 plugin API; `docs/plugin.md` records verification against `2.0.14` |
+| opencode | `opencode --version` | stock opencode **2.x** — the v2 plugin API; `docs/plugin.md` records the 2.0.14 baseline and the native v2.6.7 integrations |
 | harness | `harness --help` | lists `{doctor,config,pipeline,mcp,skills,memory,risk,secret,models,usage,replay,init,setup,tui,agents,plugin}` |
 
 - `opencode` absent: stop and ask. The user installs it (`npm create opencode@latest` or `npx opencode`, `cli.py:708-709, 1085-1086`) — you do not.
@@ -54,6 +54,7 @@ Run it from the project root (project state is cwd-relative; `--root` is a globa
 - `"agents": "<...>/opencode/agents (14 harness agents)"`
 - `"user_model": "provider/model"` — not `missing: ...`
 - `"memory"`: object with `file`, `lines`, `facts` (a fresh project legitimately shows `"lines": 0, "facts": 0`; the key must exist). `"workers"`: object with `total`, `unfinished`, `stale`.
+- `"agent_reach"`: informational only — `installed (...)` or `not installed (optional; native websearch/webfetch work without it; see docs/agent-reach.md)`. `ok` does not depend on it.
 - Functional, inside an opencode session after restart: `skills_list` returns seeded ids such as `using-agent-skills` and `ponytail` (an empty list means the plugin never activated); `manage({area: "plugin", action: "status"})` or `manage({area: "agents", action: "status"})` agrees with `harness doctor` about installed/stale; the footer chip reads `harness · <ctx>% · $<cost> · <tok> tok` (or `harness · click for stats` with no session) and clicking it opens the panel (Window, Tokens, Models, Pipeline, Todo, Workers, Skills, Agents, Memory).
 - `harness plugin path` prints the two entrypoints this build ships; diff those against the installed files if doctor says `STALE`.
 

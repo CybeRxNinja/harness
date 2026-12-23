@@ -1,7 +1,7 @@
 # Harness — status
 
-`HARNESS_MOCK=1 python -m pytest -q` → **389 passed** (7 skip without `bun` on PATH);
-`node --test tests/*.test.mjs` → **49 passed**.
+`HARNESS_MOCK=1 python -m pytest -q` → **546 passed** (8 skip without `bun` on PATH);
+`node --test tests/*.test.mjs` → **96 passed**.
 The headless CLI path was retired (9 modules + 4 commands deleted; live features run in the
 plugin) — history lives in `git log`; this file is current state only.
 
@@ -9,7 +9,7 @@ plugin) — history lives in `git log`; this file is current state only.
 
 Python core + one stock-opencode v2 plugin (`harness/plugin/{harness.ts,tui.tsx}`). No fork, no
 relay, no API keys in harness: models come from your opencode config, and every agent inherits your
-default. ~6.1k lines across 18 Python modules, stdlib-only, SQLite for state.
+default. ~7.3k lines across 19 Python modules, stdlib-only, SQLite for state.
 
 ## Model awareness and a usage ledger
 
@@ -128,6 +128,61 @@ store, and `harness plugin status` reports stale/missing bytes. The same
 operations are one native `manage` tool in-session (`area: mcp|plugin|agents|
 skills`), previewing any destructive verb until `confirm: true`.
 
+## Current state (2026-12-23)
+
+**Native opencode v2.6.7 integration.**
+- **Autosync automation.** When `ctx.experimental.automation` exposes `create`,
+  `list` and `delete`, `setup` reconciles one plugin-owned project automation
+  named `harness-autosync`: trigger `{type: "every", every: "5 minutes"}`, shell
+  action running `models sync --auto` then `usage ingest --quiet` from a
+  shell-quoted project path, `timeout: "2 minutes"`. Matching and
+  user-paused/finished automations stay untouched; only a stale **active**
+  harness automation is deleted and recreated. `automations: false` or a failed
+  create logs and does not fall back; older hosts keep the once-per-session
+  context-hook `kickAutosync` fallback.
+- **Goal mode is native.** `/goal <objective> | pause | resume | clear` is
+  opencode v2.6.7's own GoalPlugin command; harness neither registers nor
+  replaces it. The orchestrator prompt explains how to continue the pipeline
+  while goal turns arrive and never claims goal mode without `/goal`.
+- **Native background job observation.** `ctx.event.subscribe` on
+  `experimental.job.updated` (with an AbortController signal) maps `Job.Info`
+  statuses into the `workers` table by `child = childSessionID`; terminal
+  events that beat `execute.after` sit in a bounded pending map and apply when
+  `workerFinished` sees that child. Older hosts keep the detached
+  `ctx.session.wait` race fallback.
+- **Shell permission review.** On v2.6.7+, `ctx.permission.hook("evaluate")`
+  classifies single simple shell commands through `python3 -P -m harness
+  --root <dir> risk check <cmd> --kind shell --json` (5 s budget, bounded
+  per-process cache). Only `risk: safe` with `ask: false` upgrades `ask` to
+  `allow`; explicit deny never reaches the hook, compound/dangerous/unknown
+  commands and classifier failures stay ask.
+
+**Optional Agent-Reach.** The plugin registers a read-only `agent_reach` tool
+(`channels`, `version`, `read`, `search`) and `doctor` prints an informational
+`agent_reach` line; setup, login and updates stay owner-run. Read-only CLI
+verbs are on the shell allowlist and native `websearch`/`webfetch` stay first.
+Own docs: `docs/agent-reach.md`.
+
+**Permission map fixes.** Generated agents no longer emit implicit
+`read`/`glob`/`grep` allow rules, so opencode's base `*.env -> ask` guard
+survives. The safe shell list gained read-only inspection tools, git read
+subcommands, unittest/pytest variants and read-only `agent-reach` verbs;
+leading `NAME=value` assignments are stripped before the safe check
+(`FOO=1 git status`) and the `env` wrapper was removed. `bash_permission_map()`
+now emits 319 rules (170 allow, 149 ask).
+
+**CI fix.** `tests/test_scratch.py` no longer asserts that the local-only
+`.opencode/temp/artifacts/` directory exists on a fresh checkout; the reap
+survival regression still runs on a private temp root. This was the only
+failure in the last CI run on `ecc4dc7` (`1 failed, 526 passed, 7 skipped`).
+
+**Release `plugin-v0.19`.** `main` carries this state; tagging triggers
+`.github/workflows/release.yml`, which publishes `server.ts`, `harness.ts`
+and `tui.tsx` and verifies the asset list and new integration markers. The
+plugin assets are byte-identical to the checkout and install via
+`harness plugin install --from-release latest`. CI/release workflows use
+`actions/checkout@v7` and `actions/setup-python@v7`.
+
 ## Current state (2026-09-27)
 
 **Todos have a home again, and it is the harness's.** opencode 2.0.14 ships no todo tool and writes
@@ -225,8 +280,9 @@ See `docs/memory.md`.
 
 **Approval means "this is dangerous".** Shell permissions are generated from `harness/risk.py`, so a
 grep, a diff or a test run never prompts and `git push`/`rm -rf`/`DROP TABLE`/deploys always do, each
-with a reason a human can act on. Applied to the live
-`~/.config/opencode/opencode.json` (94 ask rules behind a permissive default). See
+with a reason a human can act on. Generated agent files carry the map (319 rules:
+170 allow, 149 ask behind a strict `*: ask` default), and on opencode v2.6.7+
+the plugin's permission hook lets simple safe asks skip the prompt. See
 `docs/security.md`, `docs/config.md`.
 
 **RLM retired.** Workers used to run in a headless pool sized by `budgets.max_parallel`, reaching a
@@ -248,29 +304,32 @@ a worker with an unknown kind (the headless spawn path has since been retired).
 
 ## Caveats
 
-1. **Live sessions need a model.** `opencode.json` on this machine has no `model` key, so
-   `resolve_model` reports "missing" and `doctor` exits non-zero. Models are picked in the opencode
-   TUI, or set `"model"` / `HARNESS_MODEL` explicitly.
+1. **Live sessions need a model.** When no model resolves, `doctor` reports `ok: false` and
+   `resolve_model` returns "missing". Pick a model in the opencode TUI, or set `"model"` in
+   `opencode.json` / `HARNESS_MODEL` explicitly.
 2. **The todo space is written by the plugin, not by opencode.** With the plugin removed, no tool
    writes it; the rows already there stay readable.
 3. **`stale` is computed, never persisted.** The headless `rlm.prune_stale` writer is retired;
    readers (`harness doctor`, the sidebar) derive it from status plus age, so a dead worker reads
    `◐ … · running 42m` rather than a verdict the panel invented.
-4. **Hook payloads are runtime facts, not documented types.** Compaction and `execute.after` payloads
-   were verified against opencode 2.0.14 and are wrapped in try/catch, so a payload change degrades
-   to a no-op instead of a broken turn.
+4. **Hook payloads are runtime facts, not documented types.** Compaction, `execute.after`, context,
+   `experimental.job.updated` and `permission.evaluate` payloads were verified on the opencode 2.x
+   line (2.0.14 baseline; v2.6.7 integrations in `docs/plugin.md`) and are wrapped in try/catch, so
+   a payload change degrades to a no-op instead of a broken turn.
 5. **`sessions.db` in a repo is runtime state**, gitignored, under `<project>/.opencode/harness/`.
 6. **A live plugin change needs an opencode restart.** `harness plugin install` writes
    `~/.config/opencode/plugins/harness/server.ts` byte-identically to this checkout, but the
    running process keeps the previous module until restart.
 7. **`secret_exec` fails closed without grants.** No grants file, an unknown env key, or a
    missing/empty env-key association on the placeholder is a deny, not a prompt.
-8. **Nothing here is pushed.** The working tree on top of the last commit is uncommitted.
+8. **Committed and pushed.** `main` is pushed to origin with release `plugin-v0.19`; a live plugin
+   change still needs an opencode restart.
 
 ## Verify
 
 ```bash
-HARNESS_MOCK=1 python -m pytest -q          # 389 passed (7 skip without bun)
+HARNESS_MOCK=1 python -m pytest -q          # 546 passed (8 skip without bun)
+node --test tests/*.test.mjs                # 96 passed
 sqlite3 .opencode/harness/sessions.db "select session,status,text from todos order by id desc limit 5"
 python -m harness doctor --verbose          # plugin, memory, workers, permission policy
 python -m harness memory show               # current MEMORY.md

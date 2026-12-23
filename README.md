@@ -1,6 +1,6 @@
 [![ci](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml)
 [![release](https://github.com/CybeRxNinja/harness/actions/workflows/release.yml/badge.svg)](https://github.com/CybeRxNinja/harness/releases)
-[![tests](https://img.shields.io/badge/tests-389%20passing-brightgreen)](.github/workflows/ci.yml)
+[![tests](https://img.shields.io/badge/tests-546%20passing-brightgreen)](.github/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![release](https://img.shields.io/github/v/tag/CybeRxNinja/harness?filter=plugin-v*&label=plugin)](https://github.com/CybeRxNinja/harness/releases/latest)
 
@@ -17,7 +17,7 @@ fallbacks. There is no per-role routing, pin, variant or probe.
 
 ```
 you ──> stock opencode ──> harness plugin (server.ts + tui.tsx)
-                                ├─ native tools: skills_list / skill_view / memory_recall / models_status / pipeline / risk_check / secret_exec / manage / todowrite / todoread
+                                ├─ native tools: skills_list / skill_view / memory_recall / models_status / pipeline / risk_check / secret_exec / agent_reach / manage / todowrite / todoread
                                 ├─ compaction hook → durable memory and open todos survive summarization
                                 ├─ orchestrator agent + native subagent workers, todos
                                 └─ sidebar panel: Window · Tokens · Models · Pipeline · Todo · Workers · Skills · Agents · Memory
@@ -35,20 +35,21 @@ and re-runnable locally (the former live smoke is removed):
 | --- | --- |
 | plugin loads and activates on stock opencode | formerly proven by a live smoke booting `opencode serve` and asserting `status == "active"` → `SMOKE OK` |
 | TUI half is real (panel, chip, commands) | the smoke asserted `features.tui` — set only when a `tui.tsx` entrypoint is present |
-| 19 bundled skills seeded into opencode's skill store | the smoke counted them against a live server |
+| 19 bundled skills seeded into opencode's skill store | `tests/test_plugin.py` pins seeding, idempotence, live-list fallback and inactive-project behavior; the former live smoke counted them against a real server |
 | plugin is visible in the Plugins panel | the TUI panel filters on `features.tui`; the directory install ships both entrypoints |
 | memory remembers without being asked | `tests/test_memory_auto.py`: durable facts + progress capture; 2-evidence lessons auto-promote to `.opencode/harness/MEMORY.md`; credentials refused (live sessions capture via the plugin context hook) |
-| dangerous commands ask, safe ones don't | `tests/test_risk.py`: 94 ask-rules generated from `harness/risk.py` (`git push`, `rm -rf`, `DROP TABLE`, deploys) — greps, diffs, fetches, tests never prompt |
+| dangerous commands ask, safe ones don't | `tests/test_risk.py`: 319 shell rules generated from `harness/risk.py` (149 ask, 170 allow; `git push`, `rm -rf`, `DROP TABLE`, deploys always ask) — safe reads, diffs, fetches and tests never prompt; the v2.6.7 permission hook lets simple safe commands outside the allowlist skip the prompt while compound/dangerous/unknown stay ask |
 | worker rows reach a terminal state | `tests/test_rlm.py`: `is_terminal` / `worker_timeout` readers behind `harness doctor` (live routing is opencode's native `subagent` tool) |
 | entrypoints never break a boot | `tests/test_plugin.py` transpiles both files with `Bun.Transpiler`; bad `setup()` returns are pinned by tests |
 | the model's plan lands in the harness todo space | verified on a real server: `opencode run "…call todowrite…"` → rows landed in `<project>/.opencode/harness/sessions.db` under the run's session id, painted by the panel off a real pty capture |
-| 389 tests pass (7 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` |
-| the bun-gated half runs too | with `bun` on PATH the suite runs the plugin's real activation/feature matrix (55 in `tests/test_plugin.py`) instead of skipping it; without bun those 7 skip, nothing fails |
+| 546 tests pass (8 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` (CI runs the same command on Python 3.11) |
+| the bun-gated half runs too | with `bun` on PATH the suite runs the plugin's real activation/feature matrix instead of skipping those 8 tests; without bun they skip, nothing fails (96 `node --test` contract checks also pass) |
 
-Latest release: **[`plugin-v0.17`](https://github.com/CybeRxNinja/harness/releases/tag/plugin-v0.17)**
-— `--from-release` assets are byte-identical to the checkout, a path last verified
-end-to-end on `plugin-v0.11` (`harness plugin install --from-release latest` → live
-smoke passed).
+Latest release: **[`plugin-v0.19`](https://github.com/CybeRxNinja/harness/releases/tag/plugin-v0.19)**
+— release assets (`server.ts`, `harness.ts`, `tui.tsx`) are byte-identical to the
+checkout, and `harness plugin install --from-release latest` was verified on
+`plugin-v0.19` (`harness doctor` clean). The `--from-release` path was first
+verified end-to-end on `plugin-v0.11`.
 
 ## What the plugin does
 
@@ -59,14 +60,14 @@ opencode v2:
   (`ctx.skill.transform`): build ladder (incl. **ponytail**, MIT), review,
   audit, spec-driven development, security, and more.
 - **Native tools** — `skills_list`, `skill_view`, `memory_recall`,
-  `models_status`, `pipeline`, `risk_check`, `secret_exec`, `manage`,
-  `todowrite`/`todoread` registered through
+  `models_status`, `pipeline`, `risk_check`, `secret_exec`, `agent_reach`,
+  `manage`, `todowrite`/`todoread` registered through
   `ctx.tool.transform` (no
   MCP hop): `todowrite`/`todoread` are the plan tools opencode keeps opt-in
   behind `experimental.todo`, backed by the harness todo space
   (`<project>/.opencode/harness/sessions.db` → `todos`) — the same list the
   sidebar reads and the compaction brief carries. Background subagents are
-  native in opencode 2.3, so harness no longer ships a `wait` tool. `AGENTS.md`
+  native in opencode 2.3+, so harness no longer ships a `wait` tool. `AGENTS.md`
   and three bundled
   skills (`planning-and-task-breakdown`, `incremental-implementation`,
   `using-agent-skills`) tell the agents to keep it current on evidence.
@@ -96,7 +97,19 @@ opencode v2:
 - **Risk-gated shell policy** — opencode permissions generated from
   `harness/risk.py`, so the model's advice and the host's enforcement are the
   same object: reads/fetches/tests run free, destructive commands ask with a
-  reason.
+  reason. On v2.6.7+ the plugin's `permission.hook("evaluate")` also clears
+  simple safe shell asks (including env-prefixed forms such as `FOO=1 git
+  status`) with the same classifier; denials, compound commands and classifier
+  failures stay refused or ask.
+- **Native opencode v2.6.7 integration** — one project automation
+  `harness-autosync` (`models sync --auto` + `usage ingest --quiet` every 5
+  minutes) when `ctx.experimental.automation` is available; native
+  `experimental.job.updated` events update the Workers rows; `/goal` is
+  opencode's own built-in command, never a harness tool; older 2.x hosts keep
+  the context-hook and `session.wait` fallbacks.
+- **Optional Agent-Reach** — read-only `agent_reach` tool + read-only CLI
+  verbs on the shell allowlist and a `doctor` hint; setup/login stay
+  owner-run (`docs/agent-reach.md`).
 - **Sidebar panel** (`tui.tsx`) — opencode's own row grammar and theme keys:
   Window (last-message context gauge), Tokens (+$), Models (provider + model + steps),
   Pipeline (the effective stage plan + owner model), Todo
@@ -175,9 +188,10 @@ docs/               one page per feature (start at docs/quickstart.md, docs/plug
 
 ## Docs
 
-`docs/quickstart.md` · `docs/plugin.md` · `docs/tui.md` · `docs/memory.md` ·
-`docs/rlm.md` · `docs/security.md` · `docs/config.md` · `docs/skills.md` ·
-`docs/agents.md` · `docs/mcp.md` · `docs/compression.md` ·
+`docs/quickstart.md` · `docs/install-for-agents.md` · `docs/plugin.md` ·
+`docs/tui.md` · `docs/memory.md` · `docs/rlm.md` · `docs/security.md` ·
+`docs/config.md` · `docs/skills.md` · `docs/agents.md` · `docs/agent-reach.md` ·
+`docs/mcp.md` · `docs/compression.md` ·
 `AGENTS.md` (build discipline) · `.opencode/harness/MEMORY.md` (per-project
 auto-promoted lessons — local state, not a doc)
 

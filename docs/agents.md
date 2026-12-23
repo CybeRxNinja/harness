@@ -31,8 +31,8 @@ sessions (durable facts plus lessons auto-promoted into
 `.opencode/harness/MEMORY.md`), and a turn whose test/lint run came back clean
 ticks the next box on its own. Wave width 2 (prompt guidance, not a pool), depth
 1 (`task: deny` on every specialist), worker-row timeout 600s
-(`budgets.worker_timeout_s`). Subagents run in the background in opencode 2.3: the call
-returns a `sessionID` immediately and the child's SUMMARY arrives as a
+(`budgets.worker_timeout_s`). Subagents run in the background in opencode 2.3+ (v2.6.7 native job events
+update the worker rows): the call returns a `sessionID` immediately and the child's SUMMARY arrives as a
 `<subagent>` report when it goes idle, so the orchestrator keeps working
 instead of polling or waiting. File ownership lease: only the orchestrator merges;
 workers return SUMMARY+DIFF (≤4k).
@@ -45,7 +45,12 @@ calls `risk_check` once and asks a single question naming what cannot be
 undone, then never re-asks for that action in the session. A wave is assessed
 as a batch (`risk.assess_many`), so a plan needs one question about
 its irreversible subset rather than one per step. See `docs/security.md` and
-`docs/config.md` (shell permissions are generated from `harness/risk.py`).
+`docs/config.md` (shell permissions are generated from `harness/risk.py`; on
+opencode v2.6.7+ the plugin's `permission.hook("evaluate")` also clears simple
+safe shell asks with the same classifier). Goal mode is opencode's own native
+`/goal <objective> | pause | resume | clear` command — harness neither
+registers nor replaces it, and its orchestrator prompt explains how to keep
+executing the pipeline while goal continuation arrives.
 
 Progress records itself: each turn writes a progress fact. (The retired headless
 ledger used to close a plan box on a verified turn; todos are the plan now.) See
