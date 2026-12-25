@@ -1,6 +1,10 @@
 # Quickstart
 1. Install the harness CLI: `pip install -e .` (repo) or
    `curl -fsSL https://raw.githubusercontent.com/CybeRxNinja/harness/main/install.sh | bash`.
+   The script clones/updates the latest repo in `~/.harness/src`; use
+   `bash install.sh --local [DIR]` for a local checkout, and
+   `bash install.sh --uninstall` to remove only what it added. It never edits
+   `opencode.json`, models, existing skills, plugins or agents.
    Stdlib-only, no dependencies.
 2. Install **stock opencode** (`npm create opencode@latest` or `npx opencode`).
 3. Set your model in `opencode.json` (e.g. `"model": "anthropic/claude-sonnet-4-5"`).

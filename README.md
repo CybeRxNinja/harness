@@ -117,10 +117,16 @@ opencode v2:
 ## Install
 
 ```bash
-# one shot: private venv at ~/.harness/venv + ~/.local/bin/harness symlink
+# one shot: clone/update the latest repo into ~/.harness/src, install a private
+# venv at ~/.harness/venv, symlink ~/.local/bin/harness, seed missing skills,
+# and install the opencode plugin
 curl -fsSL https://raw.githubusercontent.com/CybeRxNinja/harness/main/install.sh | bash
 # pin a release tag or commit:
 curl -fsSL https://raw.githubusercontent.com/CybeRxNinja/harness/main/install.sh | HARNESS_INSTALL_REF=plugin-v0.19 bash
+# install from a local checkout instead of git:
+bash install.sh --local [DIR]
+# remove everything the installer added; your configs and other files stay:
+bash install.sh --uninstall
 
 # or from a checkout
 pip install -e .
@@ -128,6 +134,11 @@ python -m harness setup            # seed skills, verify model + opencode binary
 python -m harness plugin install   # -> plugins/harness/{server.ts,tui.tsx} + agents/harness-*.md
 opencode                           # launch stock opencode, or: harness tui
 ```
+
+The installer never edits `opencode.json`, model configs, existing skills,
+plugins or agents. A re-run grabs the latest files when the git remote has a
+newer commit; an existing `~/.local/bin/harness` that is not its symlink is
+saved aside and restored by `--uninstall`.
 
 Set `"model"` in `opencode.json` first (e.g. `"anthropic/claude-sonnet-4-5"`);
 `harness doctor` shows what resolved (it errors when no model is configured).

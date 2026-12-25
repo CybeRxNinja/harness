@@ -68,9 +68,15 @@ specialized subagents have distinct instructions and permission boundaries.
   (`external_directory`) and sensitive paths (`.env*`, keys, `.ssh/`, `.aws/`,
   `.git/config`, CI workflows) ask first.
 - `harness doctor` exits nonzero when `ok` is false and accepts `--json`.
-- `install.sh` installs into a private virtualenv (`~/.harness/venv`) and
-  symlinks `~/.local/bin/harness`; it stops on any failed step. Set
-  `HARNESS_INSTALL_REF` to pin a tag or commit.
+- `install.sh` is the single installer/uninstaller. By default it clones or
+  fast-forwards the repo into `~/.harness/src` (fetching latest when the remote
+  is newer), installs into a private virtualenv (`~/.harness/venv`), and
+  symlinks `~/.local/bin/harness`. It never edits `opencode.json`, models,
+  existing skills, plugins or agents. `--local [DIR]` installs from a local
+  checkout instead of git. `--uninstall` removes only the files it added
+  (recorded in `~/.harness/install-manifest.tsv`, plus the plugin dir and
+  `harness-*.md` agents) and restores a displaced binary. Set
+  `HARNESS_INSTALL_REF` or pass `--ref` to pin a tag or commit.
 - `harness plugin install --from-release` verifies each asset's SHA-256 digest
   from the GitHub release API before atomically replacing either file. Release
   workflows publish `SHA256SUMS` and verify the downloaded checksums.

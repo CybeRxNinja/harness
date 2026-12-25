@@ -438,6 +438,14 @@ Uninstall removes the plugin directory, the legacy single-file plugin, and only
 the `harness-*` native agent files. It does not edit opencode.json or delete
 user files, state, or custom agents.
 
+For a script install, `bash install.sh --uninstall` removes everything the
+installer added: the plugin dir, `harness-*.md` agents, the
+`~/.local/bin/harness` symlink, `~/.harness/venv`, the managed clone
+`~/.harness/src`, and seeded skill files that are still unchanged. It leaves
+`opencode.json`, your own skills/plugins/agents and harness user state
+(`harness.jsonc`, `usage.jsonl`) alone, and restores any pre-existing binary it
+moved aside.
+
 ## Troubleshooting
 
 **`[user_blocked] Your access has been restricted due to repeated policy

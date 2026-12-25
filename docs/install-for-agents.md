@@ -41,6 +41,14 @@ harness setup                     # still required: nothing else seeds the globa
 harness plugin install --from-release latest
 ```
 
+Or use the single installer script, which clones/updates the latest repo in
+`~/.harness/src` and runs the steps above (`--local [DIR]` uses a local
+checkout instead of git):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/CybeRxNinja/harness/main/install.sh | bash
+```
+
 `--from-release latest` resolves the newest `plugin-v*` release (not GitHub's `releases/latest`, which may be a TUI release with no plugin assets) and writes plugin files only — it never calls `ensure_seed_skills`, so `harness setup` is not optional here. It also accepts `0.3`, `v0.3`, `plugin-v0.3` to pin a release. Prefer 1a: release bytes can drift from the pip package, and `harness doctor` reports that drift as `STALE`.
 
 `harness tui` is the one-shot form (seed, opt this project in, install managed agents + plugin, exec opencode). Use it only if the user asked to launch opencode; add `--setup-only` to prep without launching.
@@ -82,6 +90,8 @@ pip uninstall harness              # optional: removes the CLI
 ```
 
 `harness plugin uninstall` (`uninstall_plugin()` at `cli.py:925-950`) removes `<config>/opencode/plugins/harness/`, any legacy `<config>/opencode/plugins/harness.ts`, and the native `harness-*.md` agent files. It no longer rewrites `opencode.json`. Left behind, removable only with explicit consent: `~/.harness/` (global `skills/`, `harness.jsonc`); project state under `<project>/.opencode/harness/` (`sessions.db` with facts, todos, workers; `MEMORY.md`; `backups/`; `ui-state.json`), `<project>/.opencode/temp/`, and any project skills approved under `<project>/.opencode/skills/`; plus any older `opencode.json.bak-<timestamp>.json` backups from earlier merges.
+
+For a script install, `bash install.sh --uninstall` is the clean full removal: it deletes the plugin dir, generated `harness-*.md` agents, the `~/.local/bin/harness` symlink, `~/.harness/venv`, the managed clone `~/.harness/src`, and seeded skill files that are still unchanged. User configs, other plugins/skills/agents and `harness.jsonc`/`usage.jsonl` stay, and a pre-existing binary it moved aside is restored.
 
 Full wipe = `harness plugin uninstall`, `pip uninstall harness`, then `rm -rf ~/.harness`, `rm -rf <project>/.opencode/harness`, `rm -rf <project>/.opencode/temp`, and any project skills you installed under `<project>/.opencode/skills/`. Those deletes are irreversible: name them to the user and get a yes first. Never delete `<project>/.opencode/` wholesale — other opencode state lives there.
 
