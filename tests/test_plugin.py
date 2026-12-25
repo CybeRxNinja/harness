@@ -3762,6 +3762,10 @@ const synFor = (sid: string) => s.synthetic.filter((m: any) => m?.sessionID === 
 }
 
 console.log(JSON.stringify(out))
+// Exit explicitly: the fake harness keeps live background event subscriptions
+// open, and bun waits on them after the result is emitted. The JSON is fully
+// produced before this point, so every assertion still runs on real results.
+process.exit(0)
 """
 
 
