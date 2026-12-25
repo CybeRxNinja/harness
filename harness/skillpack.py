@@ -186,14 +186,39 @@ def parse_spec(spec: str, ref: str = "") -> dict:
     return _remote(parts[0], parts[1], use_ref, "")
 
 
+_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def _member(base: Path, rel: str) -> Path | None:
+    """Return a path inside `base`, or None for an absolute/escaping member."""
+    text = str(rel or "").strip()
+    if not text or "\x00" in text:
+        return None
+    p = Path(text)
+    if p.is_absolute() or ".." in p.parts:
+        return None
+    try:
+        base_r = base.resolve()
+        target = base / p
+        resolved = target.resolve()
+    except OSError:
+        return None
+    if resolved != base_r and base_r not in resolved.parents:
+        return None
+    return target
+
+
 def _remote(owner: str, repo: str, ref: str, subpath: str) -> dict:
     for part in (owner, repo):
         if not _NAME_RE.match(part) or part in (".", ".."):
             raise SkillPackError(f"invalid repository name: {owner}/{repo}")
     if repo.endswith(".git"):
         repo = repo[:-4]
+    ref_text = str(ref or "")
+    if ref_text and (len(ref_text) > 200 or not _REF_RE.match(ref_text) or ".." in ref_text):
+        raise SkillPackError(f"invalid git ref: {ref_text!r}")
     return {"kind": "github", "owner": owner, "repo": repo, "path": "",
-            "ref": str(ref or ""), "subpath": str(subpath or "")}
+            "ref": ref_text, "subpath": str(subpath or "")}
 
 
 def _git(args: list[str], cwd: Path | None = None) -> str:
@@ -763,12 +788,23 @@ def update_agents(root: str | Path, *, global_: bool = False, dry_run: bool = Fa
         if pack.get("error"):
             note(aid, "failed", str(pack["error"])[:120])
             continue
-        upstream = Path(str(pack["root"])) / rel
-        dest = target / f"{aid}.md"
+        root_base = Path(str(pack["root"])).resolve()
+        upstream = _member(root_base, rel)
+        if upstream is None:
+            note(aid, "failed", f"unsafe provenance path: {rel}")
+            continue
+        dest = _member(target, f"{aid}.md")
+        if dest is None:
+            note(aid, "failed", f"unsafe agent id: {aid}")
+            continue
         if not upstream.is_file():
             note(aid, "failed", f"{rel} is gone upstream")
             continue
-        blob = upstream.read_bytes()
+        info = _read_agent(upstream)
+        if info.get("skip"):
+            note(aid, "failed", f"{rel}: {info['skip']}")
+            continue
+        blob = info["data"]
         if dest.exists() and dest.read_bytes() == blob:
             note(aid, "unchanged",
                  "cached copy — upstream fetch failed (offline?)" if pack.get("stale") else "")
@@ -781,6 +817,66 @@ def update_agents(root: str | Path, *, global_: bool = False, dry_run: bool = Fa
     if not dry_run and prov and (changed or legacy):
         atomic_write(sidecar, json.dumps({"installed_at": int(time.time()),
                                           "agents": prov}, indent=2) + "\n")
+    return report
+
+
+def cache_id(spec: str) -> str:
+    """Cache directory name for a GitHub-style `owner/repo` spec, else ""."""
+    spec = str(spec or "").strip()
+    if not spec or spec.startswith("harness-"):
+        return ""
+    if Path(spec).expanduser().is_dir():
+        return ""
+    owner, sep, repo = spec.partition("/")
+    if not sep or not owner or not repo or "/" in repo:
+        return ""
+    if not _NAME_RE.match(owner) or not _NAME_RE.match(repo):
+        return ""
+    return f"{owner}--{repo}"
+
+
+def prune_cache(root: str | Path, *, global_: bool = False,
+                dry_run: bool = False) -> dict:
+    """Delete cached pack clones no installed skill or agent references."""
+    root = Path(root).resolve()
+    cache_root = state_file(root, "skill-cache")
+    used: set[str] = set()
+    for row in imported(root, global_):
+        cid = cache_id(str(row.get("repo") or ""))
+        if cid:
+            used.add(cid)
+    for sidecar in (root / ".opencode" / "agents" / AGENTS_FILE,
+                    agents_root(root, True) / AGENTS_FILE):
+        for meta in _read_agent_prov(sidecar).values():
+            cid = cache_id(str(meta.get("repo") or ""))
+            if cid:
+                used.add(cid)
+    report = {"cache_root": str(cache_root), "dry_run": bool(dry_run),
+              "removed": [], "kept": [], "bytes": 0}
+    if not cache_root.is_dir():
+        return report
+    for entry in sorted(cache_root.iterdir()):
+        if entry.name in used:
+            report["kept"].append(entry.name)
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            size = 0
+            try:
+                size = sum(p.stat().st_size for p in entry.rglob("*") if p.is_file())
+            except OSError:
+                pass
+        else:
+            try:
+                size = entry.stat().st_size
+            except OSError:
+                size = 0
+        report["removed"].append(entry.name)
+        report["bytes"] += size
+        if not dry_run:
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink(missing_ok=True)
     return report
 
 
@@ -815,8 +911,9 @@ def update_installed(root: str | Path, *, global_: bool = False,
     but never a file the pack did not claim. Drafted skills (repo
     "harness-memory") and untracked ones are reported, never guessed at.
     """
+    skills_root = _target_root(Path(root).resolve(), global_)
     report: dict = {
-        "target": str(_target_root(Path(root).resolve(), global_)),
+        "target": str(skills_root),
         "dry_run": bool(dry_run),
         "skills": [],
         "updated": 0,
@@ -854,7 +951,11 @@ def update_installed(root: str | Path, *, global_: bool = False,
         if pack.get("error"):
             note("failed", str(pack["error"]))
             continue
-        upstream = Path(str(pack["root"])) / rel
+        root_base = Path(str(pack["root"])).resolve()
+        upstream = _member(root_base, rel)
+        if upstream is None:
+            note("failed", f"unsafe provenance path: {rel}")
+            continue
         if not (upstream / "SKILL.md").is_file():
             note("failed", f"{rel}/SKILL.md is gone upstream — the pack moved or the skill was dropped")
             continue
@@ -863,24 +964,52 @@ def update_installed(root: str | Path, *, global_: bool = False,
             note("failed", str(info["skip"]))
             continue
         dest = Path(row["dir"])
-        new_files = [r for _p, r, _d in info["files"]]
-        changed = [r for _p, r, _d in info["files"]
-                   if not (dest / r).exists() or (dest / r).read_bytes() != _d]
-        removed = [r for r in (str(f) for f in (row.get("files") or []))
-                   if r not in new_files and (dest / r).is_file()]
+        try:
+            dest_resolved = dest.resolve()
+            root_resolved = skills_root.resolve()
+        except OSError:
+            note("failed", "skill directory cannot be resolved")
+            continue
+        if dest_resolved == root_resolved or root_resolved not in dest_resolved.parents:
+            note("failed", "skill directory escapes the skills root")
+            continue
+        dest = dest_resolved
+        writes: list[tuple[str, bytes, Path]] = []
+        bad = ""
+        for _p, rel_path, data in info["files"]:
+            out = _member(dest, rel_path)
+            if out is None:
+                bad = f"unsafe path in skill: {rel_path}"
+                break
+            writes.append((rel_path, data, out))
+        if bad:
+            note("failed", bad)
+            continue
+        new_files = [r for r, _d, _out in writes]
+        changed = [r for r, d, out in writes
+                   if not out.exists() or out.read_bytes() != d]
+        removed_paths: dict[str, Path] = {}
+        for raw in (str(f) for f in (row.get("files") or [])):
+            if raw in new_files:
+                continue
+            out = _member(dest, raw)
+            if out is None:
+                continue
+            if out.is_file() or out.is_symlink():
+                removed_paths[raw] = out
+        removed = list(removed_paths)
         prov_stale = {str(f) for f in (row.get("files") or [])} != set(new_files)
         if not changed and not removed and not prov_stale:
             note("unchanged",
                  "cached copy — upstream fetch failed (offline?)" if pack.get("stale") else "")
             continue
         if not dry_run:
-            for _p, rel_path, data in info["files"]:
-                out = dest / rel_path
+            for _rel_path, data, out in writes:
                 if out.exists() and out.read_bytes() == data:
                     continue
                 atomic_write(out, data)
-            for rel_path in removed:
-                (dest / rel_path).unlink(missing_ok=True)
+            for rel_path, out in removed_paths.items():
+                out.unlink(missing_ok=True)
             prov = {k: v for k, v in row.items() if k not in ("id", "dir")}
             prov.update({"commit": pack.get("commit", ""),
                          "installed_at": int(time.time()), "files": new_files})

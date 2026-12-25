@@ -100,6 +100,8 @@ def load_grants(path: str | Path | None = None) -> tuple[dict | None, str]:
             return None, "grants file exceeds 64 KiB"
         if os.name == "posix" and (info.st_mode & 0o022):
             return None, "grants file is group/world-writable"
+        if os.name == "posix" and (info.st_mode & 0o077):
+            return None, "grants file is group/world-readable; use 0600"
         data = json.loads(file.read_text(), object_pairs_hook=_strict_pairs)
     except Exception as e:
         return None, f"grants unreadable: {e}"

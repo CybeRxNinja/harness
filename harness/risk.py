@@ -94,10 +94,21 @@ DESTRUCTIVE_RULES: tuple[tuple[str, str], ...] = (
     (r"\bforget\b", "deletes remembered facts"),
 )
 
+# Commands that are not destructive by themselves, but run arbitrary code or
+# reach outside the project: they must still ask when a relaxed allowlist/hook
+# sees them.
+ELEVATED_RULES: tuple[tuple[str, str], ...] = (
+    (r"\b(python3?|node|bun|deno|perl|ruby|php)\s+-[ce]\b",
+     "runs inline code; not an inspectable project edit"),
+    (r"\b(sh|bash|zsh|fish)\s+-c\b", "runs an arbitrary shell string"),
+    (r"^\s*env(\s|$)", "runs an arbitrary command through env"),
+    (r"\bxargs\b", "builds a command from arbitrary input"),
+)
+
 # Paths whose contents are secrets or credentials: writing them is effectively
 # irreversible (the old value is gone and the new one leaks).
 SENSITIVE_PATH_RULES: tuple[tuple[str, str], ...] = (
-    (r"(^|/)\.env(\.|$)", "holds secrets; a write leaks or destroys credentials"),
+    (r"(^|/)\.env(?!\.example$)(\.|$)", "holds secrets; a write leaks or destroys credentials"),
     (r"(^|/)\.ssh/", "SSH keys and config"),
     (r"(^|/)\.aws/", "cloud credentials"),
     (r"(^|/)\.netrc$", "plaintext credentials"),
@@ -105,6 +116,36 @@ SENSITIVE_PATH_RULES: tuple[tuple[str, str], ...] = (
     (r"(^|/)\.git/config$", "repository remotes and hooks"),
     (r"(^|/)\.github/workflows/", "CI config: a push will run it with secrets"),
 )
+
+# opencode v2 file permissions match `read`/`edit` resources as path globs
+# (`*` spans `/`). These are emitted AFTER a broad allow (last match wins) so
+# sensitive files inside the project still ask. `.env`/`.env.*` read asks and
+# `.env.example` allow come from opencode's base policy; edits need their own.
+SENSITIVE_PATH_GLOBS: tuple[str, ...] = (
+    "*.ssh/*",
+    "*.aws/*",
+    "*.netrc",
+    "*id_rsa*",
+    "*id_ed25519*",
+    "*id_ecdsa*",
+    "*.git/config",
+    "*.github/workflows/*",
+)
+
+
+def sensitive_file_rules(action: str) -> list[tuple[str, str]]:
+    """Ordered (resource, effect) rules for opencode file permissions."""
+    if action == "read":
+        return [(glob, "ask") for glob in SENSITIVE_PATH_GLOBS]
+    if action == "edit":
+        return [
+            ("*.env", "ask"),
+            ("*.env.*", "ask"),
+            ("*.env.example", "allow"),
+            *[(glob, "ask") for glob in SENSITIVE_PATH_GLOBS],
+        ]
+    return []
+
 
 # Scratch that escapes the project: the file never lived in the repo, so git
 # and checkpoints cannot bring it back — same posture as `external_directory`
@@ -172,9 +213,12 @@ def is_safe_bash(cmd: str) -> bool:
 
     Prefix matching is on a word boundary, so `ls` never matches `lsof`.
     """
-    text = normalize_bash(cmd)
-    if not text:
+    raw = (cmd or "").strip()
+    if not raw:
         return True
+    if _is_compound(raw):
+        return False
+    text = normalize_bash(raw)
     if _matches(text, DESTRUCTIVE_RULES):
         return False
     head = text.split("&&")[0].split("|")[0].split(";")[0].strip()
@@ -224,8 +268,16 @@ def assess(action: str, kind: str = "auto", path: str = "", root: str | Path = "
     if k in SAFE_KINDS:
         if sensitive:
             return {"action": f"{text} -> {path}", "kind": k, "risk": ELEVATED,
-                    "irreversible": False, "ask": False, "reason": sensitive[1],
+                    "irreversible": False, "ask": True, "reason": sensitive[1],
                     "rule": "sensitive-path:" + sensitive[0]}
+        if path:
+            outside = _outside(path, root)
+            if outside:
+                return {"action": f"{text} -> {path}", "kind": k, "risk": ELEVATED,
+                        "irreversible": False, "ask": True,
+                        "reason": f"reads outside the project root ({outside}); "
+                                  "checkpoints cannot undo it",
+                        "rule": "external_directory"}
         return {"action": text, "kind": k, "risk": SAFE, "irreversible": False,
                 "ask": False, "reason": "read-only: it observes state and changes nothing",
                 "rule": None}
@@ -238,7 +290,7 @@ def assess(action: str, kind: str = "auto", path: str = "", root: str | Path = "
                         "irreversible": True, "ask": True, "reason": sensitive[1],
                         "rule": rule}
             return {"action": f"{text} -> {path}", "kind": k, "risk": ELEVATED,
-                    "irreversible": False, "ask": False, "reason": sensitive[1],
+                    "irreversible": False, "ask": True, "reason": sensitive[1],
                     "rule": rule}
         outside = _outside(path, root)
         if outside and k in WRITE_KINDS:
@@ -254,10 +306,19 @@ def assess(action: str, kind: str = "auto", path: str = "", root: str | Path = "
         if hit:
             return {"action": text, "kind": k, "risk": DESTRUCTIVE, "irreversible": True,
                     "ask": True, "reason": hit[1], "rule": hit[0]}
+        hit = _matches(norm, ELEVATED_RULES)
+        if hit:
+            return {"action": text, "kind": k, "risk": ELEVATED, "irreversible": False,
+                    "ask": True, "reason": hit[1], "rule": "elevated:" + hit[0]}
         hit = _matches(norm, SCRATCH_RULES)
         if hit:
             return {"action": text, "kind": k, "risk": ELEVATED, "irreversible": False,
                     "ask": True, "reason": hit[1], "rule": "scratch:" + hit[0]}
+        if compound:
+            return {"action": text, "kind": k, "risk": ELEVATED, "irreversible": False,
+                    "ask": True,
+                    "reason": "compound shell command or redirection; cannot auto-approve as a safe read",
+                    "rule": "compound-shell"}
         if is_safe_bash(text):
             return {"action": text, "kind": k, "risk": SAFE, "irreversible": False,
                     "ask": False, "reason": "read-only command (inspect/test/lint)",
@@ -395,6 +456,8 @@ _DESTRUCTIVE_BASH_PATTERNS = (
     "git -C * push*", "git -c * push*", "find * -delete",
     "bash -c*", "sh -c*", "python -c*", "python3 -c*",
     "node -e*", "bun -e*", "env *", "xargs *",
+    # Shell operators must not slip through a safe prefix such as `echo *`.
+    "*|*", "*;*", "*&&*", "*||*", "*>*", "*<*", "*`*", "*$(*", "*&*",
 )
 
 # Scratch outside the project (SCRATCH_RULES): emitted as prefix globs, since
@@ -453,4 +516,6 @@ def opencode_permission(read_only: bool = False, allow_safe: bool = True) -> dic
     }
     if read_only:
         perm["edit"] = "deny"
+    else:
+        perm["edit"] = "allow"
     return perm

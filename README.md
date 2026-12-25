@@ -1,6 +1,5 @@
 [![ci](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CybeRxNinja/harness/actions/workflows/ci.yml)
 [![release](https://github.com/CybeRxNinja/harness/actions/workflows/release.yml/badge.svg)](https://github.com/CybeRxNinja/harness/releases)
-[![tests](https://img.shields.io/badge/tests-546%20passing-brightgreen)](.github/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![release](https://img.shields.io/github/v/tag/CybeRxNinja/harness?filter=plugin-v*&label=plugin)](https://github.com/CybeRxNinja/harness/releases/latest)
 
@@ -28,28 +27,24 @@ Potato-PC safe: stdlib-only Python core, SQLite state, <150 MB idle, at most
 
 ## Proof of work
 
-Everything below is verified in CI (`ci.yml` gates on `HARNESS_MOCK=1 pytest`)
-and re-runnable locally (the former live smoke is removed):
+What CI runs is what is claimed here. The former live smoke is removed; the
+Bun-gated tests and the Node contract tests now run in CI instead of skipping.
 
 | claim | proof |
 | --- | --- |
-| plugin loads and activates on stock opencode | formerly proven by a live smoke booting `opencode serve` and asserting `status == "active"` → `SMOKE OK` |
-| TUI half is real (panel, chip, commands) | the smoke asserted `features.tui` — set only when a `tui.tsx` entrypoint is present |
-| 19 bundled skills seeded into opencode's skill store | `tests/test_plugin.py` pins seeding, idempotence, live-list fallback and inactive-project behavior; the former live smoke counted them against a real server |
-| plugin is visible in the Plugins panel | the TUI panel filters on `features.tui`; the directory install ships both entrypoints |
-| memory remembers without being asked | `tests/test_memory_auto.py`: durable facts + progress capture; 2-evidence lessons auto-promote to `.opencode/harness/MEMORY.md`; credentials refused (live sessions capture via the plugin context hook) |
-| dangerous commands ask, safe ones don't | `tests/test_risk.py`: 319 shell rules generated from `harness/risk.py` (149 ask, 170 allow; `git push`, `rm -rf`, `DROP TABLE`, deploys always ask) — safe reads, diffs, fetches and tests never prompt; the v2.6.7 permission hook lets simple safe commands outside the allowlist skip the prompt while compound/dangerous/unknown stay ask |
-| worker rows reach a terminal state | `tests/test_rlm.py`: `is_terminal` / `worker_timeout` readers behind `harness doctor` (live routing is opencode's native `subagent` tool) |
-| entrypoints never break a boot | `tests/test_plugin.py` transpiles both files with `Bun.Transpiler`; bad `setup()` returns are pinned by tests |
-| the model's plan lands in the harness todo space | verified on a real server: `opencode run "…call todowrite…"` → rows landed in `<project>/.opencode/harness/sessions.db` under the run's session id, painted by the panel off a real pty capture |
-| 546 tests pass (8 skip without bun), no third-party deps | `HARNESS_MOCK=1 python -m pytest -q` (CI runs the same command on Python 3.11) |
-| the bun-gated half runs too | with `bun` on PATH the suite runs the plugin's real activation/feature matrix instead of skipping those 8 tests; without bun they skip, nothing fails (96 `node --test` contract checks also pass) |
+| plugin entrypoints parse and expose the v2 contract | `tests/test_plugin.py` transpiles both files with `Bun.Transpiler`; bad `setup()` returns are pinned by tests |
+| 19 bundled skills seed opencode's skill store | `tests/test_plugin.py` pins seeding, idempotence, live-list fallback and inactive-project behavior |
+| memory captures and recalls without prompting | `tests/test_memory_auto.py`: durable facts, FTS recall, capped staging, 2-evidence lesson promotion, credential refusal |
+| dangerous commands ask, low-risk ones do not | `tests/test_risk.py`: generated permissions from `harness/risk.py`; compound commands and redirections ask; the permission hook clears single simple commands with `ask: false`, including low-risk project-local writes |
+| worker rows reach a terminal state | `tests/test_rlm.py`: `is_terminal` / `worker_timeout` readers behind `harness doctor` |
+| the todo space is shared by tool, brief and panel | `tests/test_plugin.py` exercises `todowrite`/`todoread` against the state DB; the panel reads the same table |
+| tests run in CI | `.github/workflows/ci.yml`: Python 3.11 + 3.14, Bun-gated tests, `node --test`, wheel build and installed-wheel smoke test |
+| installs cannot be swapped silently | release assets carry SHA-256 digests; `plugin install --from-release` verifies them before an atomic replace; release publishes `SHA256SUMS` |
+| secrets never land in config listings | `tests/test_mcp_manage.py` and `tests/test_secrets_policy.py`: key-only listings, owner-only grants, redacted values |
 
-Latest release: **[`plugin-v0.19`](https://github.com/CybeRxNinja/harness/releases/tag/plugin-v0.19)**
-— release assets (`server.ts`, `harness.ts`, `tui.tsx`) are byte-identical to the
-checkout, and `harness plugin install --from-release latest` was verified on
-`plugin-v0.19` (`harness doctor` clean). The `--from-release` path was first
-verified end-to-end on `plugin-v0.11`.
+Latest release: **[`plugin-v0.19`](https://github.com/CybeRxNinja/harness/releases/tag/plugin-v0.19)**.
+Newer releases publish `SHA256SUMS` and per-asset digests; the installer verifies
+them before replacing an installed plugin.
 
 ## What the plugin does
 
@@ -98,9 +93,9 @@ opencode v2:
   `harness/risk.py`, so the model's advice and the host's enforcement are the
   same object: reads/fetches/tests run free, destructive commands ask with a
   reason. On v2.6.7+ the plugin's `permission.hook("evaluate")` also clears
-  simple safe shell asks (including env-prefixed forms such as `FOO=1 git
-  status`) with the same classifier; denials, compound commands and classifier
-  failures stay refused or ask.
+  simple low-risk shell asks (including env-prefixed forms such as `FOO=1 git
+  status`) with the same classifier; denials, compound commands, high-risk asks
+  and classifier failures stay refused or ask.
 - **Native opencode v2.6.7 integration** — one project automation
   `harness-autosync` (`models sync --auto` + `usage ingest --quiet` every 5
   minutes) when `ctx.experimental.automation` is available; native
@@ -122,8 +117,10 @@ opencode v2:
 ## Install
 
 ```bash
-# one shot (installs the CLI + plugin into stock opencode)
+# one shot: private venv at ~/.harness/venv + ~/.local/bin/harness symlink
 curl -fsSL https://raw.githubusercontent.com/CybeRxNinja/harness/main/install.sh | bash
+# pin a release tag or commit:
+curl -fsSL https://raw.githubusercontent.com/CybeRxNinja/harness/main/install.sh | HARNESS_INSTALL_REF=plugin-v0.19 bash
 
 # or from a checkout
 pip install -e .
@@ -167,8 +164,8 @@ stay opencode-owned; harness wraps list/add/remove/prune for agents and scripts:
 harness tui                  # config + plugin, then launch stock opencode
 harness plugin install|status|uninstall|path
 harness agents list|status|install|uninstall   # only harness-*.md files
-harness doctor [--verbose]   # plugin, memory, workers, permission policy
-harness skills list|view|add|remove|pending|approve|reject
+harness doctor [--verbose]   # exits 1 when unhealthy; --json prints the report
+harness skills list|view|add|remove|pending|approve|reject|update|cache-prune
 harness memory search|save|refine|show|prune
 harness mcp list|add|remove|prune   # project/opencode.json (+ --global)
 harness models list|sync|status

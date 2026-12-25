@@ -130,6 +130,28 @@ def test_rendered_permissions_map_v2_actions_without_overriding_env_guard():
     assert '  - {action: "subagent", resource: "*", effect: "deny"}' in shorthand
 
 
+def test_orchestrator_allows_low_risk_project_edits_and_asks_for_sensitive_paths():
+    files = expected_agent_files()
+    orch = next(c for p, c in files.items() if p.name == "harness-orchestrator.md")
+    head = orch.split("---", 2)[1]
+    assert '  - {action: "edit", resource: "*", effect: "allow"}' in head
+    assert '  - {action: "external_directory", resource: "*", effect: "ask"}' in head
+    for resource in ("*.env", "*.ssh/*", "*.aws/*", "*id_rsa*", "*.netrc",
+                     "*.git/config", "*.github/workflows/*"):
+        assert f'  - {{action: "edit", resource: "{resource}", effect: "ask"}}' in head, resource
+    for resource in ("*.ssh/*", "*.aws/*", "*id_rsa*", "*.netrc",
+                     "*.git/config", "*.github/workflows/*"):
+        assert f'  - {{action: "read", resource: "{resource}", effect: "ask"}}' in head, resource
+    # `.env.example` stays allowed after the `.env.*` ask (last match wins).
+    assert head.index('resource: "*.env.*", effect: "ask"') < head.index(
+        'resource: "*.env.example", effect: "allow"')
+    # read-only agents keep their hard edit deny and do not get a later ask.
+    plan = next(c for p, c in files.items() if p.name == "harness-plan.md")
+    plan_head = plan.split("---", 2)[1]
+    assert '  - {action: "edit", resource: "*", effect: "deny"}' in plan_head
+    assert '  - {action: "edit", resource: "*.env", effect: "ask"}' not in plan_head
+
+
 def test_agent_files_never_pin_a_model(tmp_path, monkeypatch):
     """Every agent inherits the model the live session runs.
 

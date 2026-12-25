@@ -10,20 +10,23 @@ name: release
 # No test suite runs here on purpose: the tag points at a commit CI has already
 # tested, and the Python toolchain cost more than publishing did. What IS checked
 # is what only this workflow can break — the assets it builds and the release it
-# publishes.
+# publishes. Every asset also gets a SHA-256 digest; the installer verifies it
+# before replacing an installed plugin.
 on:
   push:
     tags: ["plugin-v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Collect assets
         run: |
           set -euo pipefail
@@ -38,29 +41,38 @@ jobs:
           grep -q 'experimental\.automation' dist/server.ts
           grep -q 'experimental\.job\.updated' dist/server.ts
           grep -Eq 'permission\??\.hook' dist/server.ts
+          (cd dist && sha256sum server.ts harness.ts tui.tsx > SHA256SUMS)
+          test -s dist/SHA256SUMS
           ls -l dist
+          cat dist/SHA256SUMS
       - name: Create or update the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="$GITHUB_REF_NAME"
+          ASSETS="dist/server.ts dist/harness.ts dist/tui.tsx dist/SHA256SUMS"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/server.ts dist/harness.ts dist/tui.tsx --clobber
+            gh release upload "$TAG" $ASSETS --clobber
           else
-            gh release create "$TAG" dist/server.ts dist/harness.ts dist/tui.tsx \
+            gh release create "$TAG" $ASSETS \
               --title "Harness plugin $TAG (stock opencode v2)" \
               --generate-notes
           fi
-      - name: Verify the published assets
+      - name: Verify the published assets and checksums
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release view "$GITHUB_REF_NAME" --json assets \
-            --jq '.assets[].name' | sort > /tmp/published.txt
-          printf 'harness.ts\nserver.ts\ntui.tsx\n' > /tmp/expected.txt
+          TAG="$GITHUB_REF_NAME"
+          gh release view "$TAG" --json assets \
+            --jq '.assets[].name' | LC_ALL=C sort > /tmp/published.txt
+          printf 'SHA256SUMS\nharness.ts\nserver.ts\ntui.tsx\n' > /tmp/expected.txt
           if ! diff -u /tmp/expected.txt /tmp/published.txt; then
-            echo "::error::release $GITHUB_REF_NAME is missing plugin assets"
+            echo "::error::release $TAG is missing plugin assets"
             exit 1
           fi
+          mkdir -p /tmp/published
+          gh release download "$TAG" -D /tmp/published \
+            -p server.ts -p harness.ts -p tui.tsx -p SHA256SUMS
+          (cd /tmp/published && sha256sum -c SHA256SUMS)

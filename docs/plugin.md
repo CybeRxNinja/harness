@@ -121,10 +121,12 @@ plugin activation. The file therefore has no imports and returns nothing; see
   the plugin registers an `evaluate` hook. For an `ask` on one or more simple
   shell commands (no operators, redirects, substitutions or grouping), each
   command is classified by `python3 -P -m harness --root <dir> risk check <cmd>
-  --kind shell --json` (results cached per process). Only `risk: safe` with
-  `ask: false` upgrades the decision to `allow`; explicit deny never reaches
-  the hook, and compound/dangerous/unknown commands or a classifier failure
-  stay `ask`. Hosts without the API keep the generated allowlist unchanged.
+  --kind shell --json` (results cached per process). Only a non-destructive
+  `ask: false` verdict upgrades the decision to `allow` (read-only/test
+  commands and low-risk project-local writes); explicit deny never reaches the
+  hook, and compound/destructive/elevated-ask wrapper commands or a classifier
+  failure stay `ask`. Hosts without the API keep the generated allowlist
+  unchanged.
 - **Native background job observation.** When `ctx.event.subscribe` exists, the
   plugin subscribes to `experimental.job.updated` with an `AbortController`
   signal. Subagent `Job.Info` updates (`completed`→`done`,

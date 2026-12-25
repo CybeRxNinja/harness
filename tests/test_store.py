@@ -20,6 +20,16 @@ def _plan(con, sql, args=()) -> str:
     return " | ".join(r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql, args))
 
 
+def test_connect_uses_wal_and_synchronous_normal(tmp_path):
+    """WAL + NORMAL keeps rollback safety and avoids an fsync per commit."""
+    con = connect(tmp_path)
+    try:
+        assert str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+        assert con.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
+    finally:
+        con.close()
+
+
 def test_hot_memory_queries_use_indexes(tmp_path):
     con = connect(tmp_path)
 

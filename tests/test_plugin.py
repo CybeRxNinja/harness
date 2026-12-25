@@ -604,7 +604,15 @@ class _FakeResp:
 
 def _fake_release_http(monkeypatch, rel: dict, bodies: dict) -> list:
     """Serve the release list / tag lookup + asset downloads from memory."""
+    import copy
+    import hashlib
     import urllib.request
+    rel = copy.deepcopy(rel)
+    for asset in rel.get("assets", []):
+        name = asset.get("name")
+        body = bodies.get(name)
+        if body is not None and not asset.get("digest"):
+            asset["digest"] = "sha256:" + hashlib.sha256(body).hexdigest()
     seen: list[str] = []
 
     def fake_urlopen(url, timeout=None):
@@ -659,6 +667,29 @@ def test_plugin_download_legacy_release_and_missing_tui(tmp_path, monkeypatch, c
     assert (dest / "server.ts").read_text() == "// legacy server"
     assert not (dest / "tui.tsx").exists()
     assert "no tui.tsx" in capsys.readouterr().err
+
+
+def test_plugin_download_verifies_digest_before_writing(tmp_path, monkeypatch):
+    """A tampered asset must not replace the working plugin."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    rel = {"tag_name": "plugin-v9.9", "assets": [
+        {"name": "server.ts", "browser_download_url": "https://x/server.ts",
+         "digest": "sha256:" + "0" * 64},
+        {"name": "tui.tsx", "browser_download_url": "https://x/tui.tsx",
+         "digest": "sha256:" + "0" * 64},
+    ]}
+    _fake_release_http(monkeypatch, rel, {
+        "server.ts": b"// tampered server",
+        "tui.tsx": b"// tampered tui",
+    })
+    from harness.cli import download_plugin
+    dest = tmp_path / "cfg" / "opencode" / "plugins" / "harness"
+    dest.mkdir(parents=True)
+    (dest / "server.ts").write_text("// working server")
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        download_plugin("latest")
+    assert (dest / "server.ts").read_text() == "// working server"
+    assert not (dest / "tui.tsx").exists()
 
 
 def test_plugin_download_rejects_assetless_release(tmp_path, monkeypatch):
@@ -1880,7 +1911,7 @@ def test_plugin_registers_permission_review_hook():
     block = srv[srv.index('ctx.permission.hook("evaluate"'):]
     assert "permissionShellCandidates(event.action, event.effect, event.resources)" in block
     assert '"risk", "check", cmd, "--kind", "shell", "--json"' in block
-    assert 'parsed.risk === "safe" && parsed.ask === false' in block
+    assert 'parsed.ask === false && parsed.risk !== "destructive"' in block
     assert 'event.effect = "allow"' in block
     assert "event.effect = \"deny\"" not in block
 

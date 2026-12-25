@@ -115,6 +115,14 @@ def test_plan_agent_has_read_only_permission_boundaries():
     assert plan["external_directory"] == "ask"
 
 
+def test_orchestrator_allows_low_risk_project_work_and_asks_outside_it():
+    data = json.loads((ROOT / "harness" / "harness-opencode.json").read_text())
+    orch = data["agent"]["orchestrator"]["permission"]
+    assert orch["edit"] == "allow"
+    assert orch["external_directory"] == "ask"
+    assert orch["task"] == "allow"
+
+
 def test_harness_writes_no_version_key_anywhere():
     root = Path(__file__).resolve().parent.parent
     bundled = (root / "harness" / "harness-opencode.json").read_text()

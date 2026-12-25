@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Installer: harness CLI via pip + opencode server plugin. Stock opencode only —
-# no forked TUI binary and no AppImage. The plugin provides seed-skill
-# registration, native skills/memory tools, and session-compaction memory
-# recall inside stock opencode. Models always come from YOUR opencode config.
+# Installer: harness CLI in a private venv + opencode server plugin. Stock
+# opencode only — no forked TUI binary and no AppImage. Set
+# HARNESS_INSTALL_REF to a tag/commit to pin the installed revision.
 REPO="${HARNESS_REPO:-CybeRxNinja/harness}"
-python3 -m pip install --break-system-packages "git+https://github.com/${REPO}.git" 2>/dev/null \
-  || python3 -m pip install "git+https://github.com/${REPO}.git"
-mkdir -p ~/.harness
-# Seed global skills, verify your model, and install the server plugin
-# (harness.ts -> ~/.config/opencode/plugins/, auto-loaded by opencode v2).
-python3 -m harness setup || true
-python3 -m harness plugin install || true
-echo "Installed. Set your model in opencode.json, then launch stock opencode:"
-echo "  opencode        # or: harness tui   (opencode config + plugin, then launches opencode)"
+REF="${HARNESS_INSTALL_REF:-}"
+SPEC="git+https://github.com/${REPO}.git"
+if [ -n "$REF" ]; then
+  SPEC="${SPEC}@${REF}"
+fi
+VENV="${HARNESS_VENV:-$HOME/.harness/venv}"
+python3 -m venv "$VENV"
+"$VENV/bin/python" -m pip install --upgrade "$SPEC"
+mkdir -p "$HOME/.local/bin"
+ln -sf "$VENV/bin/harness" "$HOME/.local/bin/harness"
+
+# Seed global skills, verify the model, and install the server plugin.
+"$VENV/bin/python" -m harness setup
+"$VENV/bin/python" -m harness plugin install
+
+echo "Installed harness into $VENV. Set your model in opencode.json,"
+echo "then launch stock opencode. If needed, add $HOME/.local/bin to PATH."

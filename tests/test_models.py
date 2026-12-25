@@ -312,6 +312,28 @@ def test_models_status_reports_counts_and_recent_without_probing(tmp_path, monke
     assert isinstance(st["warnings"], list)
 
 
+def test_models_status_reuses_cache_until_inputs_change(tmp_path, monkeypatch):
+    home = _home(tmp_path, monkeypatch)
+    from harness import models as M
+    calls = []
+    real = M.usage.records
+
+    def spy(ledger=None):
+        calls.append(ledger)
+        return real(ledger)
+
+    monkeypatch.setattr(M.usage, "records", spy)
+    first = M.models_status({}, tmp_path)
+    second = M.models_status({}, tmp_path)
+    assert calls and len(calls) == 1, "second status call must reuse the cache"
+    assert first["counts"] == second["counts"]
+    # Any model-list change invalidates the fingerprint.
+    (home / "models-available.json").write_text(json.dumps(
+        {"refreshed_at": int(time.time()), "models": ["freeco/tiny-free"]}))
+    third = M.models_status({}, tmp_path)
+    assert len(calls) == 2 and third["counts"]["available"] == 1
+
+
 def test_models_status_classifies_each_model_once(tmp_path, monkeypatch):
     """One classify per model and one ledger read: the old shape asked three
     times per model and re-parsed the ledger per provider (23 s at 1k models)."""

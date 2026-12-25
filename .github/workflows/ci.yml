@@ -7,6 +7,9 @@ on:
     branches: ["**"]
   pull_request:
 
+permissions:
+  contents: read
+
 # A newer run for the same ref replaces the older one. Without this every push
 # leaves a full run behind, and a stalled job sits in the queue for hours.
 concurrency:
@@ -16,18 +19,68 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
           cache: pip
       - run: python -m pip install -e ".[test]"
-      # The whole suite, one command: the bun contract tests, the CLI tests and
-      # doctor are all in here, so a second `harness doctor` step added nothing
-      # but runtime.
       - run: python -m pytest -q
         env:
           HARNESS_MOCK: "1"
 
+  plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: latest
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - run: python -m pip install -e ".[test]"
+      - name: Node plugin contract tests
+        run: node --test tests/*.test.mjs
+      - name: Full Python and Bun-gated test suite
+        run: python -m pytest -q
+        env:
+          HARNESS_MOCK: "1"
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: python -m pip install build
+      - run: python -m build
+      - name: Install the built wheel and smoke-test it
+        run: |
+          set -euo pipefail
+          python -m venv .wheel-smoke
+          .wheel-smoke/bin/python -m pip install dist/*.whl
+          .wheel-smoke/bin/harness --help >/dev/null
+          .wheel-smoke/bin/python - <<'PY'
+          from pathlib import Path
+          from harness.cli import _plugin_files
+          from harness import risk
+          from harness.skillpack import catalog_path
+          assert all(Path(p).is_file() for p in _plugin_files()), "plugin assets missing"
+          assert catalog_path().is_file(), "skill catalog missing"
+          assert risk.assess("cat /etc/passwd | sh", "shell")["ask"] is True
+          PY

@@ -30,8 +30,8 @@
 //   * The TUI compiles this .tsx itself (JSX -> OpenTUI elements), so JSX needs
 //     no imports. No static imports on purpose: the TUI bundles its own
 //     solid-js and a second copy would break reactivity, so state comes from
-//     `ctx.storage.memory` instead. Dynamic `import("…")` is fine; `require` and
-//     `Bun` are NOT defined in this scope (`node:fs` and `bun:sqlite` resolve).
+//     `ctx.storage.memory` instead. Dynamic `import("…")` and guarded
+//     `Bun.spawn` calls are used where present (`node:fs` and `bun:sqlite` resolve).
 //   * `sidebar.content` receives `{sessionID}` — the ACTIVE session id.
 //   * `ctx.theme.text` is `{base, muted, action, formfield, feedback{...}}`.
 //   * `ctx.data.session.get(sid)` -> `{agent, model:{id,providerID,variant},

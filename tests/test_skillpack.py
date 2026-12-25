@@ -30,6 +30,7 @@ from harness.skillpack import (
     install_agents,
     install_pack,
     parse_spec,
+    prune_cache,
     read_skill,
     sources,
     update_agents,
@@ -324,6 +325,95 @@ def test_update_never_touches_skills_it_does_not_manage(pack, project):
     assert (target / "hand-made" / "SKILL.md").read_text() == before
     # an installed pack skill that did not drift is reported, not rewritten
     assert managed["alpha"] == "unchanged" and managed["beta"] == "unchanged"
+
+
+def test_update_ignores_escaping_provenance_files(pack, project, tmp_path):
+    install_pack(str(pack), project)
+    rel_victim = project / "victim.txt"
+    abs_victim = tmp_path / "absolute-victim.txt"
+    rel_victim.write_text("keep\n")
+    abs_victim.write_text("keep\n")
+    prov_path = project / ".opencode/skills/alpha" / SOURCE_FILE
+    prov = json.loads(prov_path.read_text())
+    prov["files"] = ["SKILL.md", "../../../victim.txt", str(abs_victim)]
+    prov_path.write_text(json.dumps(prov))
+    rep = update_installed(str(project))
+    assert rel_victim.exists(), "relative traversal must not delete outside the skill"
+    assert abs_victim.exists(), "absolute paths must not delete files"
+    row = next(s for s in rep["skills"] if s["id"] == "alpha")
+    assert row["action"] == "updated"
+    assert set(json.loads(prov_path.read_text())["files"]) == {"SKILL.md", "references/notes.md"}
+
+
+def test_update_rejects_escaping_upstream_provenance_path(pack, project, tmp_path):
+    install_pack(str(pack), project)
+    outside = pack.parent / "outside-skill"
+    outside.mkdir()
+    (outside / "SKILL.md").write_text(_skill("Evil", "escaped the pack"))
+    prov_path = project / ".opencode/skills/alpha" / SOURCE_FILE
+    prov = json.loads(prov_path.read_text())
+    prov["path"] = "../outside-skill"
+    prov_path.write_text(json.dumps(prov))
+    before = (project / ".opencode/skills/alpha/SKILL.md").read_text()
+    rep = update_installed(str(project))
+    row = next(s for s in rep["skills"] if s["id"] == "alpha")
+    assert row["action"] == "failed" and "unsafe provenance path" in row["reason"]
+    assert (project / ".opencode/skills/alpha/SKILL.md").read_text() == before
+
+
+def test_update_agents_rejects_escaping_path_and_unvalidated_content(pack, project, tmp_path):
+    install_agents(str(pack), project)
+    target = project / ".opencode/agents"
+    dest = target / "code-reviewer.md"
+    before = dest.read_text()
+    sidecar = target / AGENTS_FILE
+    prov = json.loads(sidecar.read_text())
+    outside = pack.parent / "outside-agent.md"
+    outside.write_text(_agent("outside-agent", "ESCAPED"))
+    prov["agents"]["code-reviewer"]["path"] = "../outside-agent.md"
+    sidecar.write_text(json.dumps({"agents": prov["agents"]}))
+    rep = update_agents(str(project))
+    row = next(a for a in rep["agents"] if a["id"] == "code-reviewer")
+    assert row["action"] == "failed" and "unsafe provenance path" in row["reason"]
+    assert dest.read_text() == before
+
+    # A valid path that now holds a credential must still be refused.
+    prov["agents"]["code-reviewer"]["path"] = "agents/code-reviewer.md"
+    sidecar.write_text(json.dumps({"agents": prov["agents"]}))
+    (pack / "agents/code-reviewer.md").write_text(
+        _agent("code-reviewer", "UPDATED") + "\ntoken = ghp_abcdefghijklmnopqrstuvwxyz\n")
+    rep = update_agents(str(project))
+    row = next(a for a in rep["agents"] if a["id"] == "code-reviewer")
+    assert row["action"] == "failed" and "credential" in row["reason"]
+    assert dest.read_text() == before
+
+
+def test_cache_prune_removes_only_unreferenced_clones(tmp_path, project):
+    cache = project / ".opencode" / "harness" / "skill-cache"
+    (cache / "acme--used").mkdir(parents=True)
+    (cache / "acme--used" / "SKILL.md").write_text("used")
+    (cache / "old--unused").mkdir(parents=True)
+    (cache / "old--unused" / "big.bin").write_bytes(b"x" * 100)
+    skill = project / ".opencode" / "skills" / "alpha"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(_skill("Alpha", "alpha"))
+    (skill / SOURCE_FILE).write_text(json.dumps({
+        "repo": "acme/used", "path": "skills/alpha", "files": ["SKILL.md"],
+    }))
+    dry = prune_cache(str(project), dry_run=True)
+    assert dry["removed"] == ["old--unused"] and dry["kept"] == ["acme--used"]
+    assert (cache / "old--unused").exists(), "dry run must not delete"
+    rep = prune_cache(str(project))
+    assert rep["removed"] == ["old--unused"] and rep["bytes"] == 100
+    assert not (cache / "old--unused").exists()
+    assert (cache / "acme--used" / "SKILL.md").exists(), "referenced cache stays"
+
+
+def test_parse_spec_rejects_option_like_git_refs():
+    for ref in ("--upload-pack=evil", "-x", "main..other"):
+        with pytest.raises(SkillPackError, match="invalid git ref"):
+            parse_spec(f"owner/repo@{ref}")
+    assert parse_spec("owner/repo@feature/x")["ref"] == "feature/x"
 
 
 def test_update_reports_an_unresolvable_source(pack, project):

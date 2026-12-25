@@ -423,9 +423,11 @@ def stage_lesson(con, name: str, diff: str, gist: str) -> int:
     cur = con.execute("INSERT INTO pending(kind,name,diff,gist,ts) VALUES(?,?,?,?,?)",
                       ("lesson", name[:80], diff[:MAX_EVIDENCE_LEN], _clip(gist, 200), int(time.time())))
     try:
-        con.execute("DELETE FROM pending WHERE kind='lesson' AND id NOT IN "
-                    "(SELECT id FROM pending WHERE kind='lesson' ORDER BY id DESC LIMIT ?)",
-                    (PENDING_CAP,))
+        n = con.execute("SELECT COUNT(*) FROM pending WHERE kind='lesson'").fetchone()[0]
+        if n > PENDING_CAP:
+            con.execute("DELETE FROM pending WHERE kind='lesson' AND id NOT IN "
+                        "(SELECT id FROM pending WHERE kind='lesson' ORDER BY id DESC LIMIT ?)",
+                        (PENDING_CAP,))
     except Exception:
         pass
     con.commit()

@@ -11,7 +11,6 @@ import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
 
 
 def user_dir() -> Path:
@@ -96,6 +95,7 @@ def ingest(db: Path | None = None, ledger: Path | None = None, limit: int = 2000
     # the read below is a tail scan instead of a full walk of every assistant
     # message the install has ever produced (144 MB / 10k rows on this machine).
     existing_ids: set[str] = set()
+    existing_lines: list[str] = []
     since_ms = 0
     if ledger.exists():
         try:
@@ -103,6 +103,7 @@ def ingest(db: Path | None = None, ledger: Path | None = None, limit: int = 2000
                 line = line.strip()
                 if not line:
                     continue
+                existing_lines.append(line)
                 try:
                     rec = json.loads(line)
                     if "id" in rec:
@@ -198,13 +199,8 @@ def ingest(db: Path | None = None, ledger: Path | None = None, limit: int = 2000
         added += 1
 
     if new_records:
-        # Read current ledger, append new, keep newest `limit`
-        all_lines: list[str] = []
-        if ledger.exists():
-            try:
-                all_lines = [l.strip() for l in ledger.read_text().splitlines() if l.strip()]
-            except Exception:
-                all_lines = []
+        # Reuse the lines already read for dedupe: one ledger read per ingest.
+        all_lines = list(existing_lines)
         for rec in new_records:
             all_lines.append(json.dumps(rec, separators=(",", ":")))
         if len(all_lines) > limit:

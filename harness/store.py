@@ -90,6 +90,10 @@ def _initialize(con: sqlite3.Connection) -> None:
     while True:
         try:
             con.execute("PRAGMA journal_mode=WAL")
+            # WAL + NORMAL keeps rollback safety and drops the per-commit fsync
+            # that made 500 staged lessons take ~17s on a slow disk. The last
+            # transaction can be lost on OS crash/power loss, never corrupted.
+            con.execute("PRAGMA synchronous=NORMAL")
             con.executescript(SCHEMA)
             _migrate(con)
             return
@@ -195,10 +199,15 @@ def _migrate(con: sqlite3.Connection) -> None:
     # unique expression index cannot be created until they are gone: keep the
     # oldest row (MIN(id)) per lower(text) first.
     try:
-        con.execute(
-            "DELETE FROM facts WHERE id NOT IN "
-            "(SELECT MIN(id) FROM facts GROUP BY lower(text))")
-        con.commit()
+        # Only take a write lock when duplicates exist. Running this DELETE on
+        # every open turned a read into a write transaction for every caller.
+        dup = con.execute(
+            "SELECT 1 FROM facts GROUP BY lower(text) HAVING COUNT(*) > 1 LIMIT 1").fetchone()
+        if dup:
+            con.execute(
+                "DELETE FROM facts WHERE id NOT IN "
+                "(SELECT MIN(id) FROM facts GROUP BY lower(text))")
+            con.commit()
     except sqlite3.Error as exc:
         if _is_busy_error(exc):
             raise

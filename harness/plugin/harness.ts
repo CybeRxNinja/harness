@@ -1798,6 +1798,8 @@ async function todoDb(projectDir: string, create = false): Promise<any> {
     }
     const db = new Database(dbPath)
     db.run("PRAGMA busy_timeout=3000")
+    try { db.run("PRAGMA journal_mode=WAL") } catch { /* keep the existing mode */ }
+    try { db.run("PRAGMA synchronous=NORMAL") } catch { /* connection-local hint */ }
     if (create) {
       db.run(
         "CREATE TABLE IF NOT EXISTS todos(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, text TEXT, status TEXT, ts INTEGER)",
@@ -2676,6 +2678,8 @@ async function readMemoryConfig(projectDir: string): Promise<MemorySettings> {
 /** Read-write open of the project state DB, creating the live tables in the
  * store.py shape when this project has never run the harness CLI (the same
  * create-on-write precedent as the todos table). Null when unusable. */
+const MEM_MIGRATED = new Set<string>()
+
 async function memDb(projectDir: string): Promise<any> {
   try {
     const { Database } = await import("bun:sqlite").catch(() => ({}) as any)
@@ -2699,6 +2703,12 @@ async function memDb(projectDir: string): Promise<any> {
     secureDbFiles()
     const db = new Database(dbPath)
     db.run("PRAGMA busy_timeout=3000")
+    try { db.run("PRAGMA journal_mode=WAL") } catch { /* keep the existing mode */ }
+    try { db.run("PRAGMA synchronous=NORMAL") } catch { /* connection-local hint */ }
+    if (MEM_MIGRATED.has(dbPath)) {
+      secureDbFiles()
+      return db
+    }
     db.run("CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT, source TEXT, ts INTEGER)")
     // Same live FTS contract as store.py: triggers keep facts_fts in step with
     // every insert/delete so recall's FTS queries see plugin-written facts.
@@ -2767,6 +2777,7 @@ try {
     db.run(
       "CREATE TABLE IF NOT EXISTS skill_uses(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT, name TEXT, ts INTEGER)",
     )
+    MEM_MIGRATED.add(dbPath)
     secureDbFiles()
     return db
   } catch {
@@ -4029,6 +4040,9 @@ export function permissionShellCandidates(action: unknown, decision: unknown, re
   return out
 }
 
+let modelsStatusCache: { key: string; at: number; text: string } | null = null
+const MODELS_STATUS_CACHE_MS = 30_000
+
 const HarnessPlugin = {
   // the loader requires a non-empty string id
   id: "harness",
@@ -4121,13 +4135,14 @@ const HarnessPlugin = {
       log(`default agent transform failed: ${short(e)}`)
     }
 
-    // 1b. Permission review (opencode v2.6.7+): a read-only shell command
-    //     missing from the generated allowlist, or env-prefixed so the
-    //     agent's anchored rule cannot match (`HARNESS_MOCK=1 python -m
-    //     pytest`), still asks. Settle those ask decisions with the same
-    //     risk.py classifier instead: only single simple commands that
-    //     classify as `safe` move to allow. An explicit deny never reaches
-    //     this hook; compound/dangerous/unknown commands stay ask.
+    // 1b. Permission review (opencode v2.6.7+): a read-only or low-risk
+    //     project-local shell command missing from the generated allowlist,
+    //     or env-prefixed so the agent's anchored rule cannot match
+    //     (`HARNESS_MOCK=1 python -m pytest`), still asks. Settle those ask
+    //     decisions with the same risk.py classifier: only single simple
+    //     commands whose verdict is `ask: false` move to allow. An explicit
+    //     deny never reaches this hook; compound/destructive/elevated-ask
+    //     commands stay ask.
     try {
       if (typeof ctx?.permission?.hook !== "function") throw new Error("ctx.permission.hook unavailable")
       const verdicts = new Map<string, boolean>()
@@ -4145,7 +4160,7 @@ const HarnessPlugin = {
               let parsed: Rec | null = null
               try { parsed = JSON.parse(res.text) } catch { parsed = null }
               if (!parsed) return
-              ok = Boolean(res.ok && parsed.risk === "safe" && parsed.ask === false)
+              ok = Boolean(res.ok && parsed.ask === false && parsed.risk !== "destructive")
               if (verdicts.size >= 500) verdicts.clear()
               verdicts.set(cmd, ok)
             }
@@ -4335,6 +4350,14 @@ const HarnessPlugin = {
           input: { type: "object", properties: {}, additionalProperties: false },
           options: direct,
           execute: async () => {
+            const key = directory
+            if (modelsStatusCache?.key === key && Date.now() - modelsStatusCache.at < MODELS_STATUS_CACHE_MS) {
+              return { content: modelsStatusCache.text }
+            }
+            const remember = (content: string) => {
+              modelsStatusCache = { key, at: Date.now(), text: content }
+              return { content }
+            }
             const args = ["python3", "-P", "-m", "harness", "--root", directory, "models", "status", "--json"]
             const res = await run(args)
             const text = res.text.trim()
@@ -4346,9 +4369,9 @@ const HarnessPlugin = {
               }
             }
             try {
-              return { content: modelsStatusLines(JSON.parse(text)) }
+              return remember(modelsStatusLines(JSON.parse(text)))
             } catch {
-              return { content: text.slice(0, 4000) }
+              return remember(text.slice(0, 4000))
             }
           },
         })

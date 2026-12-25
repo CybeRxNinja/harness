@@ -16,7 +16,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import urllib.parse
 from pathlib import Path
@@ -268,16 +267,11 @@ def _replace_value(text: str, span: tuple[int, int, int], value: dict) -> str:
 
 
 def _write_atomic(path: Path, text: str) -> None:
+    from .skillpack import atomic_write
     path.parent.mkdir(parents=True, exist_ok=True)
-    mode = None
     if path.exists():
-        mode = stat.S_IMODE(path.stat().st_mode)
         shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text)
-    if mode is not None:
-        os.chmod(tmp, mode)
-    tmp.replace(path)
+    atomic_write(path, text)
 
 
 def remove(root: str | Path = ".", name: str = "", global_: bool = False) -> bool:

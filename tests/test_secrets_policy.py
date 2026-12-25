@@ -130,14 +130,19 @@ def test_missing_and_malformed_grants_deny(tmp_path):
         assert S.check(payload, _grants(tmp_path, raw))["allow"] is False, raw
 
 
-def test_group_writable_grants_denied(tmp_path):
+def test_group_writable_or_readable_grants_denied(tmp_path):
     from harness import secrets as S
+    payload = _payload(["curl", "-H", f"Authorization: Bearer {REF}",
+                        "https://api.github.com"])
     path = _grants(tmp_path, {"GITHUB_TOKEN": ["api.github.com"]})
     os.chmod(path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP)
-    decision = S.check(_payload(["curl", "-H", f"Authorization: Bearer {REF}",
-                                 "https://api.github.com"]), path)
+    decision = S.check(payload, path)
     assert decision["allow"] is False
     assert "group/world-writable" in decision["reason"]
+    os.chmod(path, 0o644)
+    readable = S.check(payload, path)
+    assert readable["allow"] is False
+    assert "group/world-readable" in readable["reason"]
 
 
 def test_default_port_is_allowed_but_non_default_needs_an_exact_grant(tmp_path):

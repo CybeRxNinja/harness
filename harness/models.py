@@ -106,10 +106,8 @@ def _load_json(path: Path, default):
 
 
 def _write_json(path: Path, data) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=1) + "\n")
-    tmp.rename(path)
+    from .skillpack import atomic_write
+    atomic_write(path, json.dumps(data, indent=1) + "\n")
 
 
 def _age(data: dict) -> int:
@@ -426,18 +424,42 @@ def sync_auto(cfg: dict | None = None, timeout: int = 30) -> dict:
     return {"ran": True, "reason": reason, "sync": result}
 
 
-def models_status(cfg: dict, project: str | Path = ".") -> dict:
-    """Fast model awareness for the sidebar and CLI: cached data only, no probes.
+STATUS_CACHE_VERSION = 2
+STATUS_CACHE_TTL_S = 30
 
-    One classify() per model and one ledger read for the whole report: the old
-    shape classified each model up to three times and re-parsed the usage
-    ledger once per provider, which is 23 s of CPU for a 1000-model install.
-    """
-    cfgm = cfg.get("models") or {}
-    ttl = int(cfgm.get("sync_ttl_s") or 21600)
-    data = _load_json(_available_path(), {})
+
+def _file_sig(path: Path) -> list[int] | None:
+    try:
+        st = path.stat()
+        return [st.st_mtime_ns, st.st_size]
+    except OSError:
+        return None
+
+
+def _status_cache_path() -> Path:
+    return user_dir() / "models-status-cache.json"
+
+
+def _status_key(ttl: int) -> str:
+    """Input fingerprint: any model/registry/usage/config change recomputes."""
+    package = Path(__file__).resolve().parent / "data"
+    parts = {
+        "ttl": ttl,
+        "available": _file_sig(_available_path()),
+        "registry": _file_sig(_registry_path()),
+        "recent": _file_sig(_recent_state_path()),
+        "ledger": _file_sig(usage.ledger_path()),
+        "tiers": _file_sig(package / "model-tiers.json"),
+        "benchmarks": _file_sig(package / "model-benchmarks.json"),
+        "limits": _file_sig(package / "provider-limits.json"),
+        "day": datetime.date.today().isoformat(),
+    }
+    return json.dumps(parts, sort_keys=True, separators=(",", ":"))
+
+
+def _compute_status_base() -> dict:
+    """The expensive half: classify models, aggregate usage, build quotas."""
     avail = available()
-    age_s = available_age()
     rec = usage.records()
     rows = [classify(m) for m in avail]
     # Status must answer the same question as `models list`: a model that is
@@ -478,32 +500,74 @@ def models_status(cfg: dict, project: str | Path = ".") -> dict:
                        "released": cand.get("released") or "",
                        "knowledge": cand.get("knowledge") or "",
                        "deprecated": bool(cand.get("deprecated"))})
+    return {
+        "available": len(avail),
+        "eligible": len(eligible),
+        "providers": provider_rows,
+        "recent": recent,
+        "quotas": quotas,
+        "counts": {"available": len(eligible),
+                   "free": sum(1 for r in eligible if r["free"]),
+                   "strong_free": sum(1 for r in eligible
+                                      if r["free"] and r["tier"] == "strong")},
+        "providers_count": len(providers),
+    }
+
+
+def models_status(cfg: dict, project: str | Path = ".") -> dict:
+    """Fast model awareness for the sidebar and CLI: cached data only, no probes.
+
+    The expensive half (classify each model, parse the usage ledger, build
+    quotas) is cached by input fingerprint for a short TTL. The dynamic fields
+    (`now`, sync age/stale, warnings) are rebuilt on every call.
+    """
+    cfgm = cfg.get("models") or {}
+    ttl = int(cfgm.get("sync_ttl_s") or 21600)
+    data = _load_json(_available_path(), {})
+    key = _status_key(ttl)
+    cached = _load_json(_status_cache_path(), {})
+    base: dict | None = None
+    if (isinstance(cached, dict) and cached.get("version") == STATUS_CACHE_VERSION
+            and cached.get("key") == key
+            and 0 <= time.time() - float(cached.get("at") or 0) <= STATUS_CACHE_TTL_S):
+        candidate = cached.get("base")
+        if isinstance(candidate, dict) and "counts" in candidate:
+            base = candidate
+    if base is None:
+        base = _compute_status_base()
+        try:
+            from .skillpack import atomic_write
+            atomic_write(_status_cache_path(), json.dumps({
+                "version": STATUS_CACHE_VERSION, "at": time.time(),
+                "key": key, "base": base,
+            }, separators=(",", ":")) + "\n")
+        except Exception:
+            pass
+    age_s = available_age()
     warnings: list[str] = []
-    if not avail:
+    if not base.get("available"):
         warnings.append("no models — run `harness models sync`")
     if age_s > ttl:
         warnings.append(f"model list is {age_s // 3600}h old — run `harness models sync --auto`")
     if data.get("error"):
         warnings.append(f"last sync failed: {str(data.get('error'))[:120]}")
     bench_days = _bench_age_days()
-    if avail and bench_days > BENCH_STALE_DAYS:
+    if base.get("available") and bench_days > BENCH_STALE_DAYS:
         warnings.append(f"benchmark table is {bench_days}d old — refresh "
                         "harness/data/model-benchmarks.json from the benchmark sites")
-    for prov, quota in quotas.items():
+    for prov, quota in (base.get("quotas") or {}).items():
         if quota.get("exhausted"):
             warnings.append(f"provider quota exhausted: {prov}")
     return {
         "schema": 1,
         "now": int(time.time()),
-        "sync": {"models": len(eligible), "providers": len(providers),
+        "sync": {"models": int(base.get("eligible") or 0),
+                 "providers": int(base.get("providers_count") or 0),
                  "age_s": age_s, "stale": age_s > ttl,
                  "last_error": str(data.get("error") or "")},
-        "counts": {"available": len(eligible),
-                   "free": sum(1 for r in eligible if r["free"]),
-                   "strong_free": sum(1 for r in eligible
-                                      if r["free"] and r["tier"] == "strong")},
-        "recent": recent,
-        "providers": provider_rows,
+        "counts": base["counts"],
+        "recent": base.get("recent") or [],
+        "providers": base.get("providers") or [],
         "warnings": warnings,
     }
 

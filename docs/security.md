@@ -28,15 +28,22 @@ native tools are not shell calls and are not covered by `permission.bash`.
   `python3 -c`, `node -e`, `bun -e`, `env …` and `xargs …` ask.
 - The plugin's `ctx.permission.hook("evaluate")` (opencode v2.6.7+) settles
   **ask** decisions on single simple shell commands with the same `risk.py`
-  classifier: read-only commands missing from the map and env-prefixed forms
-  such as `FOO=1 git status` or `HARNESS_MOCK=1 python -m pytest` run without a
-  prompt. Explicit deny never reaches the hook, compound/dangerous/unknown
-  commands stay ask, and a classifier error fails closed.
-- Agents whose bundled definition marks them read-only get `edit: deny`; the
-  bundled definitions set `external_directory: ask` on all but `plan`. `bash`
-  stays an ask-map rather than `deny` so opencode still advertises its `shell`
-  tool (a host requirement for some providers' free tier); the map decides
-  what actually prompts.
+  classifier: any command whose verdict is `ask: false` and not destructive
+  runs without a prompt — read-only/test commands missing from the map,
+  env-prefixed forms such as `FOO=1 git status` or `HARNESS_MOCK=1 python -m
+  pytest`, and low-risk project-local writes. Explicit deny never reaches the
+  hook; compound commands, destructive commands, elevated asks (wrappers,
+  inline code, outside scratch) stay ask, and a classifier error fails closed.
+- File tools inside the project run without a prompt: opencode's base policy
+  allows reads and searches, and the orchestrator gets `edit: allow` for
+  low-risk project edits. `external_directory: ask` prompts before any read or
+  edit outside the project root, and path-scoped `ask` rules emitted after the
+  allow rules keep sensitive files (`.env*`, `.ssh/`, `.aws/`, private keys,
+  `.git/config`, `.github/workflows/`) behind a prompt. Agents whose bundled
+  definition marks them read-only keep `edit: deny`; `bash` stays an ask-map
+  rather than `deny` so opencode still advertises its `shell` tool (a host
+  requirement for some providers' free tier); the map decides what actually
+  prompts.
 
 Harness does not intercept arbitrary shell strings before opencode runs them.
 Its classifier (`risk.assess` / `risk.assess_many` / the native `risk_check`
@@ -50,9 +57,9 @@ tool / `harness risk check "<cmd>" --json`) is the shared description of
   classified as `shell` before any tool-word shortcut, so
   `read a.py && rm -rf ~` is destructive rather than a read.
 - Writes to sensitive paths (`.env*`, `.ssh/`, `.aws/`, keys, `.git/config`, CI
-  workflows) are destructive; writes outside the project root are
-  `external_directory` asks; scratch writes to `/tmp` are elevated asks because
-  checkpoints cannot undo them.
+  workflows) are destructive and ask; reading them, or reading any path outside
+  the project root, is elevated and asks (`external_directory`); scratch writes
+  to `/tmp` are elevated asks because checkpoints cannot undo them.
 - Every verdict carries the reason shown to the owner. `risk_check` records its
   last result in project UI state for the sidebar.
 

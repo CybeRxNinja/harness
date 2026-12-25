@@ -62,8 +62,8 @@ def installed_roles() -> set[str]:
 def _render_perms(perm: dict | None) -> list[str]:
     if not isinstance(perm, dict):
         perm = {}
+    from . import risk as _risk
     if "bash" not in perm:
-        from . import risk as _risk
         perm = dict(perm)
         perm["bash"] = _risk.bash_permission_map()
     out = ["permissions:"]
@@ -82,6 +82,17 @@ def _render_perms(perm: dict | None) -> list[str]:
             "question", "write", "patch",
         }:
             out.append(f"  - {{action: \"{mapped}\", resource: \"*\", effect: \"{effect}\"}}")
+    # Path-scoped sensitive guards go last (opencode matches last-rule-wins).
+    # A deny floor (`edit: deny` on read-only agents) stays untouched: a later
+    # ask would turn the deny into a prompt.
+    def denied(action: str) -> bool:
+        return isinstance(perm.get(action), str) and perm[action].strip().lower() == "deny"
+    if not denied("edit"):
+        for resource, effect in _risk.sensitive_file_rules("edit"):
+            out.append(f"  - {{action: \"edit\", resource: \"{resource}\", effect: \"{effect}\"}}")
+    if not denied("read"):
+        for resource, effect in _risk.sensitive_file_rules("read"):
+            out.append(f"  - {{action: \"read\", resource: \"{resource}\", effect: \"{effect}\"}}")
     return out or []
 
 
@@ -132,10 +143,9 @@ def install_managed_agents(root: str | Path = ".") -> list[Path]:
         existed = path.exists()
         if not existed or path.read_text(errors="replace") != content:
             # Temp + rename: a crash mid-write cannot leave opencode loading a
-            # half-written agent prompt.
-            tmp = path.with_suffix(path.suffix + ".tmp")
-            tmp.write_text(content)
-            tmp.replace(path)
+            # half-written agent prompt. Reuse the shared atomic writer.
+            from .skillpack import atomic_write
+            atomic_write(path, content)
         installed.append(path)
     # Prune only Harness-managed files from an older package layout.
     for path in target.glob(f"{PREFIX}*.md"):

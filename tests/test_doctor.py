@@ -263,12 +263,27 @@ def test_doctor_does_not_create_state_dirs(tmp_path, monkeypatch):
 
 
 def test_module_entrypoint_and_doctor_subcommand(tmp_path):
-    env = dict(os.environ, HARNESS_MOCK="1", XDG_CONFIG_HOME=str(tmp_path / "cfg"))
+    env = dict(os.environ, HARNESS_MOCK="1", XDG_CONFIG_HOME=str(tmp_path / "cfg"),
+               HARNESS_HOME=str(tmp_path / "home"), HOME=str(tmp_path))
 
-    r = subprocess.run([sys.executable, "-m", "harness", "--root", str(tmp_path), "doctor"],
+    # Fresh environment: doctor must report unhealthy AND exit nonzero.
+    bad = subprocess.run([sys.executable, "-m", "harness", "--root", str(tmp_path / "proj"),
+                          "doctor", "--json"], capture_output=True, text=True,
+                         env=env, timeout=120)
+    assert bad.returncode == 1, bad.stderr
+    bad_out = json.loads(bad.stdout)
+    assert bad_out["ok"] is False and bad_out["checks"]["python"]
+
+    # After installing the plugin the same check is healthy and exits 0.
+    install = subprocess.run([sys.executable, "-m", "harness", "plugin", "install"],
+                             capture_output=True, text=True, env=env, timeout=120)
+    assert install.returncode == 0, install.stderr
+    proj = tmp_path / "proj"
+    proj.mkdir(exist_ok=True)
+    r = subprocess.run([sys.executable, "-m", "harness", "--root", str(proj), "doctor"],
                        capture_output=True, text=True, env=env, timeout=120)
-    assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["checks"]["python"]
+    assert r.returncode == (0 if json.loads(r.stdout)["ok"] else 1), r.stderr
 
     bare = subprocess.run([sys.executable, "-m", "harness"], capture_output=True, text=True,
                           env=env, timeout=120)

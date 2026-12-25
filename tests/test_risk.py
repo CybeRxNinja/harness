@@ -146,9 +146,36 @@ def test_writing_a_secret_file_always_asks():
     for path in (".env", ".env.production", ".ssh/id_ed25519", "id_rsa", ".aws/credentials"):
         v = R.assess("write", "write", path=path)
         assert v["ask"] is True and v["irreversible"] is True, (path, v)
-    # reading one is not a destruction, just worth flagging
+    # reading a credential is not a destruction, but it still asks first
     v = R.assess("read", "read", path=".env")
-    assert v["ask"] is False and v["risk"] == R.ELEVATED
+    assert v["ask"] is True and v["risk"] == R.ELEVATED
+    # the documented example file is not a secret
+    v = R.assess("read", "read", path=".env.example")
+    assert v["ask"] is False and v["risk"] == R.SAFE
+
+
+def test_reads_inside_the_project_are_free_and_outside_or_sensitive_paths_ask():
+    root = "/home/dev/project"
+    inside = R.assess("read", "read", path="src/app.py", root=root)
+    assert inside["ask"] is False and inside["risk"] == R.SAFE
+    for path in ("/etc/passwd", "../secrets.txt"):
+        v = R.assess("read", "read", path=path, root=root)
+        assert v["ask"] is True, (path, v)
+        assert v["rule"] == "external_directory", (path, v)
+    for path in (".env", ".ssh/id_ed25519", ".aws/credentials", "id_rsa",
+                 ".git/config", ".github/workflows/ci.yml"):
+        v = R.assess("read", "read", path=path, root=root)
+        assert v["ask"] is True, (path, v)
+        assert v["risk"] == R.ELEVATED, (path, v)
+
+
+def test_wrappers_and_inline_code_still_ask():
+    for action in ("python -c 'import os'", "python3 -c 'print(1)'",
+                   "node -e '1+1'", "bun -e '1'", "bash -c 'id'",
+                   "sh -c 'id'", "env FOO=1 ls", "xargs echo"):
+        v = R.assess(action, "shell")
+        assert v["ask"] is True, (action, v)
+        assert v["risk"] == R.ELEVATED, (action, v)
 
 
 def test_nothing_on_the_destructive_list_is_silently_allowed():
@@ -304,6 +331,25 @@ def test_strict_map_asks_for_unknown_commands_but_still_allows_known_safe_ones()
     # allow_safe=False is the strictest form: no safe allowlist at all
     strictest = R.bash_permission_map(allow_safe=False)
     assert strictest["*"] == "ask" and "pytest" not in strictest
+
+
+@pytest.mark.parametrize("action", [
+    "cat /etc/passwd | sh",
+    "echo pwned > /home/user/.bashrc",
+    "git diff > /home/user/file",
+    "echo 'x' >> ~/.ssh/authorized_keys",
+    "grep foo file > /etc/hosts",
+    "ls; echo hi",
+])
+def test_safe_first_compound_or_redirected_commands_ask(action):
+    assert R.is_safe_bash(action) is False, action
+    v = R.assess(action, "shell")
+    assert v["ask"] is True, (action, v)
+    assert v["risk"] == R.ELEVATED, (action, v)
+    assert v["irreversible"] is False, (action, v)
+    assert v["rule"] == "compound-shell", (action, v)
+    m = R.bash_permission_map()
+    assert not _map_allows(m, action), (action, m)
 
 
 @pytest.mark.parametrize("action", [

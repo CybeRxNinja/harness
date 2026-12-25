@@ -18,8 +18,9 @@ def _root(args) -> Path:
 
 def cmd_doctor(args) -> int:
     from .doctor import run
-    print(json.dumps(run(_root(args), args.verbose), indent=2))
-    return 0
+    out = run(_root(args), getattr(args, "verbose", False))
+    print(json.dumps(out, indent=2))
+    return 0 if out.get("ok") else 1
 
 
 def _pipeline_check_text(report: dict) -> str:
@@ -216,6 +217,16 @@ def cmd_skills(args) -> int:
             print(f"skills remove: {res['reason']}", file=sys.stderr)
             return 1
         print(f"{'would remove' if res['dry_run'] else 'removed'} {res['path']}")
+        return 0
+    if args.skills_action == "cache-prune":
+        from .skillpack import prune_cache
+        rep = prune_cache(root, global_=args.global_, dry_run=args.dry_run)
+        verb = "would remove" if rep["dry_run"] else "removed"
+        mb = rep["bytes"] / (1024 * 1024)
+        print(f"{verb} {len(rep['removed'])} cached pack(s), freed {mb:.1f} MB; "
+              f"kept {len(rep['kept'])} referenced pack(s)")
+        for name in rep["removed"]:
+            print(f"  {name}")
         return 0
     if args.skills_action == "sources":
         from .skillpack import sources
@@ -730,8 +741,7 @@ def _bundled_opencode_json() -> dict:
     import json as _j
     from pathlib import Path as _P
     cands = [
-        _P(__file__).resolve().parent.parent / "tui" / "harness-opencode.json",  # repo checkout
-        _P(__file__).resolve().parent / "harness-opencode.json",  # pip install (package-data)
+        _P(__file__).resolve().parent / "harness-opencode.json",  # repo checkout or pip package-data
     ]
     for c in cands:
         try:
@@ -883,25 +893,48 @@ def download_plugin(release: str = "latest") -> Path:
         except _ue.HTTPError as e:
             raise ValueError(f"no release {tag} (HTTP {e.code})") from None
     tag = rel.get("tag_name", tag)
-    assets = {a.get("name"): a["browser_download_url"] for a in rel.get("assets", [])}
+    asset_rows = {a.get("name"): a for a in rel.get("assets", [])
+                  if isinstance(a, dict) and a.get("name")}
+    assets = {name: str(a.get("browser_download_url") or "")
+              for name, a in asset_rows.items()}
     server_url, tui_url = _plugin_asset_urls(assets)
     if server_url is None:
         raise ValueError(f"no server.ts/harness.ts asset in release {tag}")
-    plugdir = _plugins_dir()
-    dest_dir = _install_dir(plugdir)
+    server_name = "server.ts" if "server.ts" in assets else "harness.ts"
+    tui_name = "tui.tsx" if "tui.tsx" in assets else "tui.ts"
+
+    import hashlib as _hl
+    from .skillpack import atomic_write as _atomic
+
+    def _verified(name: str, url: str) -> bytes:
+        digest = str((asset_rows.get(name) or {}).get("digest") or "")
+        if not digest.startswith("sha256:") or len(digest) != 71:
+            raise ValueError(f"release {tag} asset {name} has no SHA-256 digest; "
+                             "cannot verify the download")
+        want = digest[7:].lower()
+        with _u.urlopen(url, timeout=120) as r:
+            data = r.read()
+        got = _hl.sha256(data).hexdigest()
+        if got != want:
+            raise ValueError(f"checksum mismatch for {name}: expected {want}, got {got}")
+        return data
+
+    # Verify every asset before writing either file, so a bad download leaves
+    # the previously installed plugin intact.
+    server_data = _verified(server_name, server_url)
+    tui_data = _verified(tui_name, tui_url) if tui_url else None
+    dest_dir = _install_dir(_plugins_dir())
     dest_dir.mkdir(parents=True, exist_ok=True)
-    with _u.urlopen(server_url, timeout=120) as r:
-        (dest_dir / "server.ts").write_bytes(r.read())
-    if tui_url:
-        with _u.urlopen(tui_url, timeout=120) as r:
-            (dest_dir / "tui.tsx").write_bytes(r.read())
+    _atomic(dest_dir / "server.ts", server_data)
+    if tui_data is not None:
+        _atomic(dest_dir / "tui.tsx", tui_data)
     else:
         (dest_dir / "tui.tsx").unlink(missing_ok=True)
         print(f"harness: release {tag} has no tui.tsx — server-only install; the "
               "TUI Plugins panel will list harness under Server only "
               "(re-run with --from-release latest once a newer release ships it)",
               file=sys.stderr)
-    _remove_legacy_single_file(plugdir)
+    _remove_legacy_single_file(_plugins_dir())
     print(f"plugin {tag} downloaded to {dest_dir}")
     return dest_dir
 
@@ -917,7 +950,7 @@ def install_plugin() -> Path:
     show harness: the list filters on features.tui, set only for plugins
     with a `tui` entrypoint."""
     import json as _j
-    import shutil as _sh
+    from .skillpack import atomic_write as _atomic
     plugdir = _plugins_dir()
     plugdir.mkdir(parents=True, exist_ok=True)
     base = Path(__file__).resolve().parent / "plugin"
@@ -934,12 +967,13 @@ def install_plugin() -> Path:
         Keeps the installed mtime on a no-change reinstall, so one is
         visibly a no-op (and opencode has no reason to reload)."""
         dst = dest_dir / name
+        data = src.read_bytes()
         try:
-            if dst.is_file() and dst.read_bytes() == src.read_bytes():
+            if dst.is_file() and dst.read_bytes() == data:
                 return
         except OSError:
             pass
-        _sh.copy2(src, dst)
+        _atomic(dst, data)
 
     _sync(src_server, "server.ts")
     if src_tui.exists():
@@ -1167,11 +1201,9 @@ def cmd_risk(args) -> int:
         if not text:
             print("risk check needs a command or action", file=sys.stderr)
             return 2
-        out = R.assess(text, kind=args.kind, path=args.path)
-        if args.json:
-            print(json.dumps(out, indent=2))
-        else:
-            print(json.dumps(out, indent=2))
+        out = R.assess(text, kind=args.kind, path=args.path,
+                       root=getattr(args, "root", "."))
+        print(json.dumps(out, indent=2))
         return 0
     return 2
 
@@ -1182,6 +1214,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd")
     d = sub.add_parser("doctor")
     d.add_argument("--verbose", action="store_true")
+    d.add_argument("--json", action="store_true", help="print JSON (the default output)")
     d.set_defaults(fn=cmd_doctor)
     g = sub.add_parser("config")
     g.add_argument("config_action", choices=["get", "set", "show"])
@@ -1217,7 +1250,8 @@ def build_parser() -> argparse.ArgumentParser:
     k = sub.add_parser("skills")
     k.add_argument("skills_action",
                    choices=["list", "view", "pending", "approve", "reject",
-                            "add", "remove", "sources", "draft", "match", "update"])
+                            "add", "remove", "sources", "draft", "match", "update",
+                            "cache-prune"])
     k.add_argument("name", nargs="?", default="",
                    help="skill id/name; for `add`: owner/repo, a GitHub URL, or a local directory")
     k.add_argument("--subpath", default="")
