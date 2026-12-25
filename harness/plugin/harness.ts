@@ -769,7 +769,7 @@ async function prepareSecretExec(input: Rec, sessionID: string): Promise<
 async function secretPolicy(payload: Rec, directory: string): Promise<Rec> {
   try {
     const out = await runBudget([
-      "python3", "-P", "-m", "harness", "--root", directory,
+      await harnessPython(), "-P", "-m", "harness", "--root", directory,
       "secret", "check", JSON.stringify(payload), "--json",
     ], 10000)
     const parsed = JSON.parse(String(out.text ?? "").trim())
@@ -897,6 +897,52 @@ async function runBudget(cmd: string[], budgetMs: number, feed?: string,
 }
 
 /**
+ * Python interpreter that can import harness. The one-line installer puts the
+ * package in ~/.harness/venv, where the system `python3` cannot see it; probing
+ * bare `python3` also fails under an isolated HOME. Resolve once per process:
+ * explicit HARNESS_PYTHON, the interpreter behind the `harness` CLI on PATH,
+ * an explicit HARNESS_VENV, the installer venv, then python3. Callers keep
+ * `-P` and cwd `/` so only the installed package is imported. Exported for tests.
+ */
+let HARNESS_PYTHON: Promise<string> | null = null
+
+async function harnessPythonCandidates(): Promise<string[]> {
+  const out: string[] = []
+  const override = String(process.env.HARNESS_PYTHON ?? "").trim()
+  if (override) out.push(override)
+  try {
+    const exe = (globalThis as any)?.Bun?.which?.("harness")
+    if (exe) {
+      const fs = await import("node:fs")
+      const head = String(fs.readFileSync(exe, "utf8")).split("\n", 1)[0] ?? ""
+      const m = /^#!\s*(\S+)/.exec(head)
+      if (m && /python/i.test(m[1])) out.push(m[1])
+    }
+  } catch {
+    /* not a script or unreadable: try the next candidate */
+  }
+  const venv = String(process.env.HARNESS_VENV ?? "").trim()
+  if (venv) out.push(`${venv.replace(/\/+$/, "")}/bin/python`)
+  const home = process.env.HOME ?? ""
+  if (home) out.push(`${home}/.harness/venv/bin/python`)
+  out.push("python3")
+  return [...new Set(out)]
+}
+
+export function harnessPython(): Promise<string> {
+  if (!HARNESS_PYTHON) {
+    HARNESS_PYTHON = (async () => {
+      for (const py of await harnessPythonCandidates()) {
+        const probe = await run([py, "-P", "-c", "import harness"], undefined, 5000)
+        if (probe.ok) return py
+      }
+      return "python3"
+    })()
+  }
+  return HARNESS_PYTHON
+}
+
+/**
  * `ctx.skill.list()` returns the raw server response, whose shape differs
  * between versions (`SkillInfo[]`, `{data: [...]}`, `{skills: [...]}`).
  * Normalize whatever comes back into an array.
@@ -988,7 +1034,7 @@ async function skillRoots(projectDir?: string): Promise<string[]> {
     roots.push(`${projectDir}/.opencode/skills`)
   }
   const py = await run([
-    "python3", "-P", "-c",
+    await harnessPython(), "-P", "-c",
     "import harness,os; print(os.path.join(os.path.dirname(harness.__file__),'data','skills'))",
   ])
   if (py.ok && py.text.trim()) roots.push(py.text.trim())
@@ -1223,10 +1269,11 @@ const AUTOSYNC_STATE = { sessions: new Set<string>(), lastNoSession: 0 }
 function kickAutosync(directory: string, sessionID: string): void {
   try {
     if (!autosyncGate(sessionID || undefined, AUTOSYNC_STATE, Date.now(), AUTOSYNC_TTL_MS)) return
-    const base = ["python3", "-P", "-m", "harness", "--root", directory]
-    void runBudget([...base, "models", "sync", "--auto"], 60000)
-      .then(() => runBudget([...base, "usage", "ingest", "--quiet"], 60000))
-      .catch(() => {})
+    void (async () => {
+      const base = [await harnessPython(), "-P", "-m", "harness", "--root", directory]
+      await runBudget([...base, "models", "sync", "--auto"], 60000)
+      await runBudget([...base, "usage", "ingest", "--quiet"], 60000)
+    })().catch(() => {})
   } catch {
     /* a model cache refresh must never break a turn */
   }
@@ -1248,8 +1295,8 @@ const AUTOSYNC_TIMEOUT = "2 minutes"
  * Native opencode v2.6.7+ automation spec: one shell action every five minutes
  * running the same refresh kickAutosync used, bounded by the native timeout.
  */
-export function autosyncAutomation(directory: string): Rec {
-  const base = `python3 -P -m harness --root ${shellQuote(directory)}`
+export function autosyncAutomation(directory: string, python = "python3"): Rec {
+  const base = `${shellQuote(python)} -P -m harness --root ${shellQuote(directory)}`
   return {
     directory,
     name: AUTOSYNC_AUTOMATION_NAME,
@@ -1335,7 +1382,7 @@ async function ensureNativeAutomations(ctx: Rec, directory: string, log: (m: str
     }
     const api = ctx.experimental.automation
     const existing = asAutomations(await api.list({ directory }))
-    const spec = autosyncAutomation(directory)
+    const spec = autosyncAutomation(directory, await harnessPython())
     const plan = automationReconcile(existing, spec)
     if (plan.action === "none") return
     if (plan.action === "recreate") {
@@ -1407,7 +1454,7 @@ function installGateLine(directory: string): Promise<string> {
   entry.promise = (async () => {
     try {
       // `plugin status` exits non-zero when stale, so judge the stdout, not res.ok.
-      const res = await run(["python3", "-P", "-m", "harness", "--root", directory,
+      const res = await run([await harnessPython(), "-P", "-m", "harness", "--root", directory,
                              "plugin", "status", "--json"], undefined, 5000)
       const text = res.text.trim()
       if (!text) {
@@ -3654,6 +3701,9 @@ function sweepStaleWorkers(db: any, timeoutS: number): void {
 //     completion). Every foreground wait uses the host's -1 sentinel so there
 //     is no fixed execution-time guess; timeout:0 would still fall back to the
 //     host's 120s default. Automation and Code Mode shells are left untouched.
+//     Child (subagent) sessions are never monitored: a synthetic notice sent
+//     after the subagent finishes would wake it again, so their shells run
+//     directly and send no notices.
 //     Feature-detected by setup: absent ctx.event/session.synthetic/tool.transform
 //     leaves older hosts byte-for-byte on their previous paths.
 // ---------------------------------------------------------------------------
@@ -3935,6 +3985,24 @@ async function sendShellSynthetic(ctx: Rec, log: (m: string) => void, payload: R
   }
 }
 
+/**
+ * True when the shell's session is a child (subagent) session. Hosts without
+ * ctx.session.get (or a failed lookup) keep the previous monitor behavior.
+ */
+async function sessionIsChild(ctx: Rec, sessionID: string): Promise<boolean> {
+  if (!sessionID || typeof ctx?.session?.get !== "function") return false
+  try {
+    const res = await ctx.session.get({ sessionID })
+    const info =
+      res && typeof res === "object" && (res as Rec).info && typeof (res as Rec).info === "object"
+        ? (res as Rec).info
+        : res
+    return Boolean((info as Rec)?.parentID)
+  } catch {
+    return false
+  }
+}
+
 async function onShellOutput(ctx: Rec, log: (m: string) => void, entry: ShellEntry): Promise<void> {
   if (entry.terminal || entry.outputTriggered) return
   entry.outputTriggered = true
@@ -4193,6 +4261,10 @@ async function installShellMonitorTool(ctx: Rec, log: (m: string) => void): Prom
               contextCallID = String(context?.callID ?? context?.id ?? "")
               command = String(input?.command ?? "")
               if (!sessionID) return orig(patchedInput, context)
+              // Subagent (child) sessions are never monitored: after the
+              // subagent finishes, a late synthetic would wake it again. Keep
+              // the unbounded timeout so the child waits for its own shell.
+              if (await sessionIsChild(ctx, sessionID)) return orig(patchedInput, context)
               if (mode === "foreground") {
                 triggerPromise = new Promise((resolve) => { triggerResolve = resolve })
               }
@@ -4835,7 +4907,7 @@ const HarnessPlugin = {
             let ok = verdicts.get(cmd)
             if (ok === undefined) {
               const res = await run(
-                ["python3", "-P", "-m", "harness", "--root", directory,
+                [await harnessPython(), "-P", "-m", "harness", "--root", directory,
                  "risk", "check", cmd, "--kind", "shell", "--json"], undefined, 5000)
               let parsed: Rec | null = null
               try { parsed = JSON.parse(res.text) } catch { parsed = null }
@@ -5038,14 +5110,14 @@ const HarnessPlugin = {
               modelsStatusCache = { key, at: Date.now(), text: content }
               return { content }
             }
-            const args = ["python3", "-P", "-m", "harness", "--root", directory, "models", "status", "--json"]
+            const args = [await harnessPython(), "-P", "-m", "harness", "--root", directory, "models", "status", "--json"]
             const res = await run(args)
             const text = res.text.trim()
             if (!text) {
               return {
                 content:
-                  "models_status unavailable: `python3 -m harness models status` returned nothing " +
-                  "(is harness installed for python3?)",
+                  "models_status unavailable: `harness models status` returned nothing " +
+                  "(is harness installed for the plugin's Python?)",
               }
             }
             try {
@@ -5070,14 +5142,14 @@ const HarnessPlugin = {
             // The plan names the owner model; read the live session so a TUI
             // switch is reflected here too.
             const env = await sessionModelEnv(context)
-            const res = await run(["python3", "-P", "-m", "harness", "--root", directory,
+            const res = await run([await harnessPython(), "-P", "-m", "harness", "--root", directory,
                                    "pipeline", "--json"], env)
             const text = res.text.trim()
             if (!text) {
               return {
                 content:
-                  "pipeline unavailable: `python3 -m harness pipeline --json` returned nothing " +
-                  "(is harness installed for python3?) — use the default order triage → plan " +
+                  "pipeline unavailable: `harness pipeline --json` returned nothing " +
+                  "(is harness installed for the plugin's Python?) — use the default order triage → plan " +
                   "(auto) → build → verify → report.",
               }
             }
@@ -5108,7 +5180,7 @@ const HarnessPlugin = {
             const text = String(input?.command ?? input?.action ?? "").trim()
             if (!text) return { content: "risk_check needs command or action" }
             try {
-              const args = ["python3", "-P", "-m", "harness", "--root", directory, "risk", "check", text, "--json"]
+              const args = [await harnessPython(), "-P", "-m", "harness", "--root", directory, "risk", "check", text, "--json"]
               if (input?.kind) args.push("--kind", String(input.kind))
               const res = await run(args, undefined, 30000)
               const out = res.text || res.err
@@ -5265,7 +5337,7 @@ const HarnessPlugin = {
                   "call again with `confirm: true` to apply it.",
               }
             }
-            const argv = ["python3", "-P", "-m", "harness", "--root", directory]
+            const argv = [await harnessPython(), "-P", "-m", "harness", "--root", directory]
             if (area === "mcp") {
               argv.push("mcp", action)
               if (name) argv.push(name)
@@ -5288,7 +5360,7 @@ const HarnessPlugin = {
             // named ...`); reporting only the empty stdout hid every reason.
             const text = (res.text || res.err).trim()
             if (!text) {
-              return { content: `manage: ${area} ${action} returned nothing${res.ok ? "" : " and failed"} (is harness installed for python3?)` }
+              return { content: `manage: ${area} ${action} returned nothing${res.ok ? "" : " and failed"} (is harness installed for the plugin's Python?)` }
             }
             return { content: `${res.ok ? "" : "exit non-zero — "}${text.slice(0, 4000)}` }
           },

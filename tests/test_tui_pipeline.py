@@ -210,7 +210,9 @@ def test_pipeline_spawn_is_trusted_bounded_and_failures_retry():
     tui = _tui_text()
     start = tui.index("async function pipelinePlan(directory: string)")
     body = tui[start:tui.index("\nconst HarnessTui", start)]
-    assert '["python3", "-P", "-m", "harness", "--root", directory, "pipeline", "--json"]' in body
+    assert "harnessPythonCandidates(fs)" in tui, "venv-installed harness must be reachable from the sidebar"
+    assert '[py, "-P", "-m", "harness", "--root", directory, "pipeline", "--json"]' in body
+    assert '"python3", "-P"' not in tui
     assert 'cwd: "/"' in body
     assert "proc?.kill?.()" in body
     assert "SCAN_MS" in body

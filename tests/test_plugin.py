@@ -977,6 +977,7 @@ import { Database } from "bun:sqlite"
 const file = process.argv[2]
 const mod: any = await import(file)
 const plug = mod.default
+const harnessPy = await mod.harnessPython()
 const SCRATCH = (() => {
   const base = resolve(process.cwd(), ".opencode", "temp")
   mkdirSync(base, { recursive: true })
@@ -1063,13 +1064,13 @@ async function autoSetup(existing: any[] | ((dir: string) => any[]), opts: any =
   out.expectedDir = a.dir
 }
 {
-  const a = await autoSetup((dir) => [{ id: "aut_keep", status: "active", ...mod.autosyncAutomation(dir) }])
+  const a = await autoSetup((dir) => [{ id: "aut_keep", status: "active", ...mod.autosyncAutomation(dir, harnessPy) }])
   out.autoMatchCreated = a.created.length
   out.autoMatchDeleted = a.deleted.length
 }
 {
   const a = await autoSetup((dir) => [{
-    id: "aut_paused", status: "paused", ...mod.autosyncAutomation(dir),
+    id: "aut_paused", status: "paused", ...mod.autosyncAutomation(dir, harnessPy),
     trigger: { type: "every", every: "1 hour" }, action: { type: "shell", command: "old" },
   }])
   out.autoPausedCreated = a.created.length
@@ -1077,7 +1078,7 @@ async function autoSetup(existing: any[] | ((dir: string) => any[]), opts: any =
 }
 {
   const a = await autoSetup((dir) => [{
-    id: "aut_stale", status: "active", ...mod.autosyncAutomation(dir),
+    id: "aut_stale", status: "active", ...mod.autosyncAutomation(dir, harnessPy),
     trigger: { type: "every", every: "1 hour" }, action: { type: "shell", command: "old" },
   }])
   out.autoStaleCreated = a.created.length
@@ -3133,13 +3134,25 @@ def test_plugin_python_subprocesses_are_trusted_and_bounded():
     before `-m`/`-c` and the project only via `--root`; child output is read
     through the bounded stream helper, including the risk_check CLI path."""
     srv = _srv_text()
+    # install.sh puts harness in ~/.harness/venv; every harness CLI call must
+    # resolve the interpreter through harnessPython() instead of assuming the
+    # system python3 can import it.
+    assert "export function harnessPython(): Promise<string>" in srv
+    assert "HARNESS_PYTHON" in srv and "HARNESS_VENV" in srv
+    harness_lines = [
+        line for line in srv.splitlines()
+        if '"-m", "harness"' in line and "cmds:" not in line
+    ]
+    assert len(harness_lines) >= 8, harness_lines
+    for line in harness_lines:
+        assert "harnessPython()" in line, line
+    assert '"python3", "-P"' not in srv
     py_lines = [
         line for line in srv.splitlines()
         if '"python3"' in line and "cmds:" not in line
     ]
-    assert py_lines, "expected python3 subprocess sites"
-    for line in py_lines:
-        assert '"python3", "-P"' in line, line
+    assert len(py_lines) == 3, py_lines  # candidate, probe fallback, autosync default
+    for line in py_lines + harness_lines:
         assert '"-I"' not in line, f"-I breaks harness imports: {line}"
     assert srv.count('cwd: "/"') == 3, "run/runSecret/runBudget all pin trusted cwd"
     assert not re.search(r"cwd:\s*(?:directory|projectDir|process\.cwd\(\))", srv)
@@ -3149,7 +3162,7 @@ def test_plugin_python_subprocesses_are_trusted_and_bounded():
     assert "const CHILD_OUTPUT_CAP = 65536" in srv
     risk = srv[srv.index('name: "risk_check"'):srv.index('name: "secret_exec"')]
     assert 'const res = await run(args, undefined, 30000)' in risk
-    assert '"python3", "-P", "-m", "harness", "--root", directory' in risk
+    assert 'await harnessPython(), "-P", "-m", "harness", "--root", directory' in risk
     assert "Bun.spawn(" not in risk and "spawn(" not in risk
 
 
@@ -3472,6 +3485,11 @@ function makeShellCtx(dir: string) {
       hook: async (n: string, fn: any) => { hooks[`session:${n}`] = fn },
       wait: async () => {},
       synthetic: async (msg: any) => { synthetic.push(msg); return msg },
+      get: async (arg: any) => {
+        const sid = String(arg?.sessionID ?? arg ?? "")
+        if (sid.startsWith("ses_child")) return { id: sid, parentID: "ses_parent" }
+        return { id: sid }
+      },
     },
     event: {
       subscribe: (opts: any) => {
@@ -3734,6 +3752,86 @@ const synFor = (sid: string) => s.synthetic.filter((m: any) => m?.sessionID === 
   out.codeSyntheticAfterExit = synFor("ses_code").length
 }
 
+// ---- child session (subagent): no early return, no synthetic notices ----
+{
+  const outFile = join(dir, "child-fg.log")
+  const base = s.origCalls.length
+  let resolveChildOrig: (v: any) => void = () => {}
+  const childOrig = new Promise((resolve) => {
+    resolveChildOrig = (v: any) => resolve(v)
+  })
+  const childResult = {
+    output: {
+      shellID: "sh_child_fg", exitCode: 0, truncated: false, fullOutputPath: outFile,
+      wallTimeSeconds: 0.2, output: "child done",
+    },
+    content: [{ type: "text", text: "original child result" }],
+    metadata: { status: "completed", shellID: "sh_child_fg" },
+  }
+  s.setOrig(() => childOrig)
+  const childCall = s.shellTool().execute({ command: "child-build" }, { sessionID: "ses_child_fg", id: "call_child_fg" })
+  let childEarlyResolved = false
+  void childCall.then(() => { childEarlyResolved = true })
+  out.childFgOrigCalled = await waitFor(() => s.origCalls.length > base, 500)
+  const childOrigCall = s.origCalls[base]
+  out.childFgTimeout = childOrigCall?.input?.timeout
+  shellPush({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_child_fg", status: "running", command: "child-build", cwd: dir,
+        shell: "/bin/bash", file: outFile,
+        metadata: { sessionID: "ses_child_fg", callID: "call_child_fg" },
+        time: { started: Date.now() },
+      },
+    },
+  })
+  writeFileSync(outFile, "child first output\n")
+  await sleep(200)
+  out.childFgNoEarlyReturn = !childEarlyResolved
+  resolveChildOrig(childResult)
+  const childRes = await withTimeout(childCall, "child foreground result")
+  out.childFgSameObject = childRes === childResult
+  out.childFgResultShellId = childRes?.output?.shellID
+  shellPush({ type: "shell.exited", data: { id: "sh_child_fg", exit: 0, status: "exited" } })
+  await sleep(120)
+  out.childFgSyntheticCount = synFor("ses_child_fg").length
+}
+{
+  const outFile = join(dir, "child-bg.log")
+  const base = s.origCalls.length
+  const childBgResult = {
+    output: {
+      shellID: "sh_child_bg", exitCode: null, truncated: false, fullOutputPath: outFile,
+      wallTimeSeconds: 0, output: "",
+    },
+    content: [{ type: "text", text: "child background running" }],
+    metadata: { status: "running", shellID: "sh_child_bg" },
+  }
+  s.setOrig(() => Promise.resolve(childBgResult))
+  const childBgCall = s.shellTool().execute({ command: "child-serve", background: true }, { sessionID: "ses_child_bg", id: "call_child_bg" })
+  const childBgRes = await withTimeout(childBgCall, "child background call")
+  out.childBgSameObject = childBgRes === childBgResult
+  out.childBgOrigBackground = s.origCalls[base]?.input?.background === true
+  shellPush({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_child_bg", status: "running", command: "child-serve", cwd: dir,
+        shell: "/bin/bash", file: outFile,
+        metadata: { sessionID: "ses_child_bg", callID: "call_child_bg", background: true },
+        time: { started: Date.now() },
+      },
+    },
+  })
+  writeFileSync(outFile, "child bg output\n")
+  await sleep(150)
+  out.childBgSyntheticAfterOutput = synFor("ses_child_bg").length
+  shellPush({ type: "shell.exited", data: { id: "sh_child_bg", exit: 0, status: "exited" } })
+  await sleep(120)
+  out.childBgSyntheticAfterExit = synFor("ses_child_bg").length
+}
+
 // ---- missing host APIs: setup still succeeds, shell monitor stays off ----
 {
   const dirM = fixture("harness-shell-noevent-")
@@ -3835,6 +3933,18 @@ def test_plugin_shell_monitor(tmp_path):
     assert out["bgSynHasCommand"] is True, out
     assert out["bgSyntheticAfterExit"] == 1, out
     assert out["bgSynSameTextAfterExit"] is True, out
+
+    # child session (subagent): no early return, no synthetic notices
+    assert out["childFgOrigCalled"] is True, out
+    assert out["childFgTimeout"] == -1, out
+    assert out["childFgNoEarlyReturn"] is True, out
+    assert out["childFgSameObject"] is True, out
+    assert out["childFgResultShellId"] == "sh_child_fg", out
+    assert out["childFgSyntheticCount"] == 0, out
+    assert out["childBgSameObject"] is True, out
+    assert out["childBgOrigBackground"] is True, out
+    assert out["childBgSyntheticAfterOutput"] == 0, out
+    assert out["childBgSyntheticAfterExit"] == 0, out
 
     # automation and codemode: untouched input, no notices
     assert out["autoOrigTimeout"] == 30000, out

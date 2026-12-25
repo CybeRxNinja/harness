@@ -146,8 +146,11 @@ plugin activation. The file therefore has no imports and returns nothing; see
   running, and the shell's eventual exit (or deletion) sends one
   `ctx.session.synthetic` terminal notice. Background shells get a one-time
   first-output synthetic (the host still sends its own background completion);
-  automation and Code Mode shells are left untouched. Older hosts without all
-  three APIs see no extra subscription or transform.
+  automation and Code Mode shells are left untouched. Child (subagent)
+  sessions are never monitored: `ctx.session.get` reports a `parentID`, so
+  their shells run directly with no early return and no synthetic notices. A
+  late notice to a finished subagent would start it again. Older hosts without
+  all three APIs see no extra subscription or transform.
 
 ## The management tool (`manage`)
 

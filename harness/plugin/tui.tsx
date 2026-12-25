@@ -1038,6 +1038,32 @@ function pipelineStamp(directory: string, fs: any): string {
   return parts.join("|")
 }
 
+/** Python candidates that may import harness: explicit override, the
+ * interpreter behind the `harness` CLI on PATH (install.sh installs into
+ * ~/.harness/venv, where system python3 cannot see the package), HARNESS_VENV,
+ * ~/.harness/venv, then python3. */
+function harnessPythonCandidates(fs: any): string[] {
+  const out: string[] = []
+  const override = String(process.env.HARNESS_PYTHON ?? "").trim()
+  if (override) out.push(override)
+  try {
+    const exe = (globalThis as any)?.Bun?.which?.("harness")
+    if (exe && fs && typeof fs.readFileSync === "function") {
+      const head = String(fs.readFileSync(exe, "utf8")).split("\n", 1)[0] ?? ""
+      const m = /^#!\s*(\S+)/.exec(head)
+      if (m && /python/i.test(m[1])) out.push(m[1])
+    }
+  } catch {
+    /* not a script or unreadable: try the next candidate */
+  }
+  const venv = String(process.env.HARNESS_VENV ?? "").trim()
+  if (venv) out.push(`${venv.replace(/\/+$/, "")}/bin/python`)
+  const home = String(process.env.HOME ?? "")
+  if (home) out.push(`${home}/.harness/venv/bin/python`)
+  out.push("python3")
+  return [...new Set(out)]
+}
+
 async function pipelinePlan(directory: string): Promise<{ lines: string[]; value: string }> {
   let fs: any = null
   try {
@@ -1049,37 +1075,52 @@ async function pipelinePlan(directory: string): Promise<{ lines: string[]; value
   if (pipelineCache !== null && pipelineCache.key === key &&
       (pipelineCache.until === 0 || Date.now() < pipelineCache.until)) return pipelineCache
   let doc: Rec | null = null
-  let proc: any = null
-  let timer: any = null
   try {
     if (typeof Bun !== "undefined" && typeof Bun.spawn === "function") {
-      proc = Bun.spawn(
-        ["python3", "-P", "-m", "harness", "--root", directory, "pipeline", "--json"],
-        { stdout: "pipe", stderr: "ignore", cwd: "/" },
-      )
-      const [text, code] = await Promise.race([
-        Promise.all([new Response(proc.stdout).text(), proc.exited]),
-        new Promise<any>((resolve) => {
-          timer = setTimeout(() => {
+      for (const py of harnessPythonCandidates(fs)) {
+        let proc: any = null
+        let timer: any = null
+        try {
+          proc = Bun.spawn(
+            [py, "-P", "-m", "harness", "--root", directory, "pipeline", "--json"],
+            { stdout: "pipe", stderr: "ignore", cwd: "/" },
+          )
+          const [text, code] = await Promise.race([
+            Promise.all([new Response(proc.stdout).text(), proc.exited]),
+            new Promise<any>((resolve) => {
+              timer = setTimeout(() => {
+                try {
+                  proc?.kill?.()
+                } catch {
+                  /* already exited */
+                }
+                resolve(["", -1])
+              }, SCAN_MS)
+            }),
+          ]) as [string, number]
+          if (code === 0) {
             try {
-              proc?.kill?.()
+              doc = JSON.parse(text)
             } catch {
-              /* already exited */
+              doc = null
             }
-            resolve(["", -1])
-          }, SCAN_MS)
-        }),
-      ]) as [string, number]
-      if (code === 0) doc = JSON.parse(text)
+            if (doc) break
+          }
+        } catch {
+          /* this interpreter cannot reach harness: try the next candidate */
+        } finally {
+          if (timer !== null) {
+            try {
+              clearTimeout(timer)
+            } catch {
+              /* already fired */
+            }
+          }
+        }
+      }
     }
   } catch {
     /* no python, harness not installed, bad JSON: retry after the short TTL */
-  } finally {
-    try {
-      if (timer !== null) clearTimeout(timer)
-    } catch {
-      /* already fired */
-    }
   }
   const got: Rec = (doc as unknown as Rec) || {}
   const stages = Array.isArray(got.stages) ? got.stages : []
