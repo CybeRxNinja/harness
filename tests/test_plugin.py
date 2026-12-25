@@ -3342,3 +3342,517 @@ def test_plugin_manage_confirm_gates_and_input_validation():
     assert "if (dryRun && mutating && !cliDryRun)" in tool
     assert 'if (dryRun && cliDryRun) argv.push("--dry-run")' in tool
     assert "destructive" not in tool
+
+
+# Continuous shell execution monitoring: the foreground `shell` tool must not
+# guess an execution timeout; instead it waits for the real exit and returns
+# early on first output (or terminal event), leaving the original promise
+# pending, while the monitor sends one synthetic notice for the outcome.
+SHELL_MONITOR = r"""
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+
+const file = process.argv[2]
+const root = process.argv[3]
+const plug: any = (await import(file)).default
+
+const fixture = (prefix: string): string => {
+  const d = mkdtempSync(join(root, prefix))
+  mkdirSync(join(d, ".opencode"), { recursive: true })
+  writeFileSync(join(d, ".opencode", "harness.jsonc"), "{}\n")
+  return d
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const waitFor = async (check: () => boolean, ms = 2000) => {
+  const end = Date.now() + ms
+  while (Date.now() < end) {
+    try { if (check()) return true } catch {}
+    await sleep(10)
+  }
+  return false
+}
+const withTimeout = async (p: any, label: string, ms = 2000) => {
+  let timer: any = null
+  try {
+    return await Promise.race([
+      Promise.resolve(p),
+      new Promise((_, rej) => {
+        timer = setTimeout(() => rej(new Error(`timeout waiting for ${label}`)), ms)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+const typesOf = (opts: any): string[] =>
+  Array.isArray(opts?.types) ? opts.types.map(String)
+    : typeof opts?.types === "string" ? [opts.types] : []
+
+function makeShellCtx(dir: string) {
+  const skills: any[] = []
+  const tools: any[] = []
+  const hooks: any = {}
+  const synthetic: any[] = []
+  const subscribes: any[] = []
+  const origCalls: any[] = []
+  let updateCalls = 0
+  let origImpl: (input: any, context: any) => any = async () => ({})
+
+  const fakeShell: any = {
+    name: "shell",
+    description: "fake shell",
+    input: {},
+    execute: (input: any, context: any) => {
+      origCalls.push({ input, context })
+      return origImpl(input, context)
+    },
+  }
+  tools.push(fakeShell)
+
+  const makeStream = () => {
+    const queue: any[] = []
+    const waiters: any[] = []
+    return {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            if (queue.length) return Promise.resolve({ value: queue.shift(), done: false })
+            return new Promise((resolve) => waiters.push(resolve))
+          },
+          return() { return Promise.resolve({ value: undefined, done: true }) },
+        }
+      },
+      push(ev: any) {
+        if (waiters.length) waiters.shift()({ value: ev, done: false })
+        else queue.push(ev)
+      },
+    }
+  }
+
+  const editor: any = {
+    list: () => tools.slice(),
+    get: (name: string) => tools.find((x: any) => x.name === name),
+    add: (t: any) => { tools.push(t) },
+    update: (name: string, fn: any) => {
+      const t = tools.find((x: any) => x.name === name)
+      if (!t) return false
+      updateCalls += 1
+      const r = fn(t)
+      const apply = (v: any) => {
+        if (v && typeof v === "object" && v !== t) {
+          const i = tools.indexOf(t)
+          if (i >= 0) tools[i] = v
+        }
+        return true
+      }
+      if (r && typeof r.then === "function") return r.then(apply).catch(() => false)
+      return apply(r)
+    },
+    remove: (name: string) => {
+      const i = tools.findIndex((x: any) => x.name === name)
+      if (i >= 0) tools.splice(i, 1)
+    },
+  }
+
+  const ctx: any = {
+    location: { directory: dir },
+    options: {},
+    skill: {
+      list: async () => skills,
+      transform: async (cb: any) => {
+        await cb({ list: () => skills, add: (s: any) => skills.push(s) })
+      },
+    },
+    tool: {
+      transform: async (cb: any) => { await cb(editor) },
+      hook: async (n: string, fn: any) => { hooks[`tool:${n}`] = fn },
+    },
+    session: {
+      hook: async (n: string, fn: any) => { hooks[`session:${n}`] = fn },
+      wait: async () => {},
+      synthetic: async (msg: any) => { synthetic.push(msg); return msg },
+    },
+    event: {
+      subscribe: (opts: any) => {
+        const stream = makeStream()
+        subscribes.push({ opts, push: stream.push })
+        return stream
+      },
+    },
+  }
+
+  return {
+    ctx, tools, hooks, synthetic, subscribes, origCalls,
+    get updateCalls() { return updateCalls },
+    shellTool: () => tools.find((t: any) => t.name === "shell"),
+    setOrig: (fn: (input: any, context: any) => any) => { origImpl = fn },
+  }
+}
+
+const out: any = {}
+const dir = fixture("harness-shell-main-")
+const s = makeShellCtx(dir)
+out.setupReturned = (await plug.setup(s.ctx)) === undefined
+out.mainUpdateCalls = s.updateCalls
+
+const shellSubs = s.subscribes.filter((x: any) => typesOf(x.opts).includes("shell.created"))
+const shellSub = shellSubs[0]
+out.shellSubCount = shellSubs.length
+out.shellTypes = shellSub ? typesOf(shellSub.opts) : []
+out.shellHasSignal = Boolean(shellSub?.opts?.signal)
+const shellPush = (ev: any) => {
+  if (!shellSub) throw new Error("no shell subscription registered")
+  shellSub.push(ev)
+}
+const synFor = (sid: string) => s.synthetic.filter((m: any) => m?.sessionID === sid)
+
+// ---- foreground: early return on first output, original stays pending, one
+// terminal notice when the shell actually exits ----
+{
+  const outFile = join(dir, "fg.log")
+  const base = s.origCalls.length
+  let fgOrigSettled = false
+  let resolveFgOrig: (v: any) => void = () => {}
+  const stalled = new Promise((resolve) => {
+    resolveFgOrig = (v: any) => { fgOrigSettled = true; resolve(v) }
+  })
+  // never resolved by the test: early return must not wait on it
+  s.setOrig(() => stalled)
+  const fgInput: any = { command: "build" }
+  const fgCall = s.shellTool().execute(fgInput, { sessionID: "ses_fg", id: "call_fg" })
+  out.fgOrigCalled = await waitFor(() => s.origCalls.length > base, 500)
+  const fgOrig = s.origCalls[base]
+  out.fgOrigTimeout = fgOrig?.input?.timeout
+  out.fgOrigCommand = fgOrig?.input?.command
+  out.fgOrigInputSameRef = fgOrig?.input === fgInput
+  out.fgInputUntouched = fgInput.timeout === undefined
+
+  shellPush({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_fg", status: "running", command: "build", cwd: dir,
+        shell: "/bin/bash", file: outFile,
+        metadata: { sessionID: "ses_fg", callID: "call_fg" },
+        time: { started: Date.now() },
+      },
+    },
+  })
+  writeFileSync(outFile, "first line\nsecond line\n")
+
+  const res = await withTimeout(fgCall, "foreground early return")
+  out.fgResultShellId = res?.output?.shellID
+  out.fgResultStatus = res?.metadata?.status
+  out.fgResultContentHasLine = JSON.stringify(res?.content ?? "").includes("first line")
+  out.fgResultExitCode = res?.output?.exitCode === null ? null : String(res?.output?.exitCode)
+  out.fgResultTruncated = res?.output?.truncated
+  out.fgResultFullOutputPathMatches = res?.output?.fullOutputPath === outFile
+  out.fgResultWallTimeNumber =
+    typeof res?.output?.wallTimeSeconds === "number" && res?.output?.wallTimeSeconds >= 0
+  out.fgResultOutputString = typeof res?.output?.output === "string"
+  out.fgResultMetadataShellId = res?.metadata?.shellID
+  out.fgOrigStillPending = !fgOrigSettled
+
+  shellPush({ type: "shell.exited", data: { id: "sh_fg", exit: 0, status: "exited" } })
+  out.fgSynFound = await waitFor(() => synFor("ses_fg").length >= 1, 2000)
+  await sleep(60)
+  const fgSyn = synFor("ses_fg")
+  out.fgSyntheticCount = fgSyn.length
+  const fgText = String(fgSyn[0]?.text ?? "")
+  out.fgSynPreview = fgText.slice(0, 240)
+  out.fgSynSession = fgSyn[0]?.sessionID === "ses_fg"
+  out.fgSynHasShellId = fgText.includes("sh_fg")
+  out.fgSynHasExit = /exit/i.test(fgText)
+  out.fgSynHasCompletion = /complet|success|done|finish/i.test(fgText)
+  out.fgSynMetaHarnessShell = fgSyn[0]?.metadata?.harnessShell ?? null
+  void resolveFgOrig
+}
+
+// ---- fast call: original resolves before any output, returns unchanged, no synthetic ----
+{
+  const base = s.origCalls.length
+  const outFile = join(dir, "fast.log")
+  const fastResult = {
+    output: {
+      shellID: "sh_fast", exitCode: 0, truncated: false, fullOutputPath: outFile,
+      wallTimeSeconds: 0.1, output: "done",
+    },
+    content: [{ type: "text", text: "original fast result" }],
+    metadata: { status: "completed", shellID: "sh_fast" },
+  }
+  s.setOrig(() => Promise.resolve(fastResult))
+  const fastCall = s.shellTool().execute({ command: "fast" }, { sessionID: "ses_fast", id: "call_fast" })
+  shellPush({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_fast", status: "running", command: "fast", cwd: dir,
+        shell: "/bin/bash", file: outFile,
+        metadata: { sessionID: "ses_fast", callID: "call_fast" },
+        time: { started: Date.now() },
+      },
+    },
+  })
+  const fastRes = await withTimeout(fastCall, "fast original result")
+  out.fastOrigCalled = s.origCalls.length > base
+  out.fastSameObject = fastRes === fastResult
+  out.fastResultShellId = fastRes?.output?.shellID
+  shellPush({ type: "shell.exited", data: { id: "sh_fast", exit: 0, status: "exited" } })
+  await sleep(120)
+  out.fastSyntheticCount = synFor("ses_fast").length
+}
+
+// ---- background: returns immediately, one first-output notice, no terminal duplicate ----
+{
+  const outFile = join(dir, "bg.log")
+  const base = s.origCalls.length
+  const bgResult = {
+    output: {
+      shellID: "sh_bg", exitCode: null, truncated: false, fullOutputPath: outFile,
+      wallTimeSeconds: 0, output: "",
+    },
+    content: [{ type: "text", text: "running in background" }],
+    metadata: { status: "running", shellID: "sh_bg" },
+  }
+  s.setOrig(() => Promise.resolve(bgResult))
+  const bgCall = s.shellTool().execute({ command: "serve", background: true }, { sessionID: "ses_bg", id: "call_bg" })
+  const bgRes = await withTimeout(bgCall, "background call")
+  const bgOrig = s.origCalls[base]
+  out.bgOrigBackground = bgOrig?.input?.background === true
+  out.bgOrigCommand = bgOrig?.input?.command
+  out.bgResultShellId = bgRes?.output?.shellID
+  out.bgResultStatus = bgRes?.metadata?.status
+
+  shellPush({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_bg", status: "running", command: "serve", cwd: dir,
+        shell: "/bin/bash", file: outFile,
+        metadata: { sessionID: "ses_bg", callID: "call_bg", background: true },
+        time: { started: Date.now() },
+      },
+    },
+  })
+  writeFileSync(outFile, "bg first output line\n")
+  out.bgSynFound = await waitFor(() => synFor("ses_bg").length >= 1, 2000)
+  await sleep(40)
+  const bgBefore = synFor("ses_bg")
+  const bgTextBefore = String(bgBefore[0]?.text ?? "")
+  out.bgSyntheticCount = bgBefore.length
+  out.bgSynPreview = bgTextBefore.slice(0, 240)
+  out.bgSynHasShellId = bgTextBefore.includes("sh_bg")
+  out.bgSynHasCommand = bgTextBefore.includes("serve")
+
+  shellPush({ type: "shell.exited", data: { id: "sh_bg", exit: 0, status: "exited" } })
+  await sleep(120)
+  const bgAfter = synFor("ses_bg")
+  out.bgSyntheticAfterExit = bgAfter.length
+  out.bgSynSameTextAfterExit = String(bgAfter[0]?.text ?? "") === bgTextBefore && bgBefore.length > 0
+}
+
+// ---- automation and codemode: input passes through untouched, no notices ----
+{
+  const outFile = join(dir, "auto.log")
+  const base = s.origCalls.length
+  const autoResult = {
+    output: {
+      shellID: "sh_auto", exitCode: null, truncated: false, fullOutputPath: outFile,
+      wallTimeSeconds: 0, output: "",
+    },
+    content: [{ type: "text", text: "auto running" }],
+    metadata: { status: "running", shellID: "sh_auto" },
+  }
+  s.setOrig(() => Promise.resolve(autoResult))
+  const autoInput: any = { command: "x", timeout: 30000 }
+  const autoCall = s.shellTool().execute(autoInput, {
+    sessionID: "ses_auto", id: "call_auto", automation: { id: "aut_1" },
+  })
+  const autoRes = await withTimeout(autoCall, "automation call")
+  const autoOrig = s.origCalls[base]
+  out.autoOrigTimeout = autoOrig?.input?.timeout
+  out.autoOrigSameInput = autoOrig?.input === autoInput
+  out.autoInputUntouched = autoInput.timeout === 30000
+  out.autoResultShellId = autoRes?.output?.shellID
+  shellPush({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_auto", status: "running", command: "x", cwd: dir,
+        shell: "/bin/bash", file: outFile,
+        metadata: { sessionID: "ses_auto", callID: "call_auto" },
+        time: { started: Date.now() },
+      },
+    },
+  })
+  writeFileSync(outFile, "auto output\n")
+  await sleep(150)
+  out.autoSyntheticCount = synFor("ses_auto").length
+  shellPush({ type: "shell.exited", data: { id: "sh_auto", exit: 0, status: "exited" } })
+  await sleep(100)
+  out.autoSyntheticAfterExit = synFor("ses_auto").length
+}
+{
+  const outFile = join(dir, "code.log")
+  const base = s.origCalls.length
+  const codeResult = {
+    output: {
+      shellID: "sh_code", exitCode: null, truncated: false, fullOutputPath: outFile,
+      wallTimeSeconds: 0, output: "",
+    },
+    content: [{ type: "text", text: "codemode running" }],
+    metadata: { status: "running", shellID: "sh_code" },
+  }
+  s.setOrig(() => Promise.resolve(codeResult))
+  const codeInput: any = { command: "y", timeout: 30000 }
+  const codeCall = s.shellTool().execute(codeInput, {
+    sessionID: "ses_code", id: "call_code", codemode: true,
+  })
+  const codeRes = await withTimeout(codeCall, "codemode call")
+  const codeOrig = s.origCalls[base]
+  out.codeOrigTimeout = codeOrig?.input?.timeout
+  out.codeOrigSameInput = codeOrig?.input === codeInput
+  out.codeInputUntouched = codeInput.timeout === 30000
+  out.codeResultShellId = codeRes?.output?.shellID
+  shellPush({
+    type: "shell.created",
+    data: {
+      info: {
+        id: "sh_code", status: "running", command: "y", cwd: dir,
+        shell: "/bin/bash", file: outFile,
+        metadata: { sessionID: "ses_code", callID: "call_code" },
+        time: { started: Date.now() },
+      },
+    },
+  })
+  writeFileSync(outFile, "codemode output\n")
+  await sleep(150)
+  out.codeSyntheticCount = synFor("ses_code").length
+  shellPush({ type: "shell.exited", data: { id: "sh_code", exit: 0, status: "exited" } })
+  await sleep(100)
+  out.codeSyntheticAfterExit = synFor("ses_code").length
+}
+
+// ---- missing host APIs: setup still succeeds, shell monitor stays off ----
+{
+  const dirM = fixture("harness-shell-noevent-")
+  const sM = makeShellCtx(dirM)
+  delete sM.ctx.event
+  let threw = ""
+  let ret: any
+  try { ret = await plug.setup(sM.ctx) } catch (e: any) { threw = String(e?.message ?? e) }
+  out.missingNoEventThrew = threw
+  out.missingNoEventReturned = ret === undefined
+  out.missingNoEventSubscribes = sM.subscribes.length
+  out.missingNoEventUpdateCalls = sM.updateCalls
+}
+{
+  const dirM2 = fixture("harness-shell-nosynth-")
+  const sM2 = makeShellCtx(dirM2)
+  delete sM2.ctx.session.synthetic
+  let threw = ""
+  let ret: any
+  try { ret = await plug.setup(sM2.ctx) } catch (e: any) { threw = String(e?.message ?? e) }
+  out.missingNoSynThrew = threw
+  out.missingNoSynReturned = ret === undefined
+  out.missingNoSynShellSubs = sM2.subscribes.filter((x: any) => typesOf(x.opts).includes("shell.created")).length
+  out.missingNoSynUpdateCalls = sM2.updateCalls
+  out.missingNoSynSubscribeTypes = sM2.subscribes.map((x: any) => x.opts?.types ?? null)
+}
+
+console.log(JSON.stringify(out))
+"""
+
+
+@pytest.mark.skipif(BUN is None, reason="bun is not installed")
+def test_plugin_shell_monitor(tmp_path):
+    """Continuous shell observation: foreground shell calls pass timeout=-1,
+    return early on first output with the original promise still pending, send
+    one terminal synthetic notice on exit, background calls return immediately
+    with one first-output notice and no duplicate terminal notice, automation
+    and codemode calls are untouched, and hosts missing event/synthetic APIs
+    keep setup working without installing the shell monitor."""
+    from harness.cli import _plugin_files
+    script = tmp_path / "shell_monitor.ts"
+    script.write_text(SHELL_MONITOR)
+    env = {**os.environ, "HOME": str(tmp_path)}
+    r = subprocess.run([BUN, "run", str(script), _plugin_files()[0], str(tmp_path)],
+                       capture_output=True, text=True, timeout=180, cwd=str(REPO_ROOT), env=env)
+    assert r.returncode == 0, r.stderr[-3000:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+
+    # setup + feature detection: one shell subscription with signal
+    assert out["setupReturned"] is True, out
+    assert out["mainUpdateCalls"] >= 1, out
+    assert out["shellSubCount"] == 1, out
+    assert out["shellHasSignal"] is True, out
+    for t in ("shell.created", "shell.exited", "shell.deleted"):
+        assert t in out["shellTypes"], (t, out["shellTypes"])
+
+    # foreground
+    assert out["fgOrigCalled"] is True, out
+    assert out["fgOrigTimeout"] == -1, out
+    assert out["fgOrigCommand"] == "build", out
+    assert out["fgOrigInputSameRef"] is False, out
+    assert out["fgInputUntouched"] is True, out
+    assert out["fgResultShellId"] == "sh_fg", out
+    assert out["fgResultStatus"] == "running", out
+    assert out["fgResultContentHasLine"] is True, out
+    assert out["fgResultExitCode"] is None, out
+    assert out["fgResultTruncated"] is False, out
+    assert out["fgResultFullOutputPathMatches"] is True, out
+    assert out["fgResultWallTimeNumber"] is True, out
+    assert out["fgResultOutputString"] is True, out
+    assert out["fgResultMetadataShellId"] == "sh_fg", out
+    assert out["fgOrigStillPending"] is True, out
+    assert out["fgSynFound"] is True, out
+    assert out["fgSyntheticCount"] == 1, out
+    assert out["fgSynSession"] is True, out
+    assert out["fgSynHasShellId"] is True, out
+    assert out["fgSynHasExit"] is True, out
+    assert out["fgSynHasCompletion"] is True, out
+    assert out["fgSynMetaHarnessShell"] == "sh_fg", out
+
+    # original resolves before output -> unchanged result, no synthetic
+    assert out["fastOrigCalled"] is True, out
+    assert out["fastSameObject"] is True, out
+    assert out["fastResultShellId"] == "sh_fast", out
+    assert out["fastSyntheticCount"] == 0, out
+
+    # background -> immediate result, one first-output notice, no terminal duplicate
+    assert out["bgResultShellId"] == "sh_bg", out
+    assert out["bgResultStatus"] == "running", out
+    assert out["bgOrigBackground"] is True, out
+    assert out["bgOrigCommand"] == "serve", out
+    assert out["bgSynFound"] is True, out
+    assert out["bgSyntheticCount"] == 1, out
+    assert out["bgSynHasShellId"] is True, out
+    assert out["bgSynHasCommand"] is True, out
+    assert out["bgSyntheticAfterExit"] == 1, out
+    assert out["bgSynSameTextAfterExit"] is True, out
+
+    # automation and codemode: untouched input, no notices
+    assert out["autoOrigTimeout"] == 30000, out
+    assert out["autoOrigSameInput"] is True, out
+    assert out["autoInputUntouched"] is True, out
+    assert out["autoResultShellId"] == "sh_auto", out
+    assert out["autoSyntheticCount"] == 0, out
+    assert out["autoSyntheticAfterExit"] == 0, out
+    assert out["codeOrigTimeout"] == 30000, out
+    assert out["codeOrigSameInput"] is True, out
+    assert out["codeInputUntouched"] is True, out
+    assert out["codeResultShellId"] == "sh_code", out
+    assert out["codeSyntheticCount"] == 0, out
+    assert out["codeSyntheticAfterExit"] == 0, out
+
+    # missing APIs: setup succeeds, no shell subscribe, no tool update
+    assert out["missingNoEventThrew"] == "", out
+    assert out["missingNoEventReturned"] is True, out
+    assert out["missingNoEventSubscribes"] == 0, out
+    assert out["missingNoEventUpdateCalls"] == 0, out
+    assert out["missingNoSynThrew"] == "", out
+    assert out["missingNoSynReturned"] is True, out
+    assert out["missingNoSynShellSubs"] == 0, out
+    assert out["missingNoSynUpdateCalls"] == 0, out
+    assert out["missingNoSynSubscribeTypes"] == [["experimental.job.updated"]], out

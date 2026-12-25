@@ -3645,6 +3645,665 @@ function sweepStaleWorkers(db: any, timeoutS: number): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 7c. Shell execution monitor (opencode v2.6.7+):
+//     Foreground model `shell` calls are wrapped so the first streamed output
+//     returns a running result early while the original command keeps running;
+//     its exit later arrives as one session.synthetic notice. Background shells
+//     get a one-time first-output synthetic (the host still sends its own exit
+//     completion). Every foreground wait uses the host's -1 sentinel so there
+//     is no fixed execution-time guess; timeout:0 would still fall back to the
+//     host's 120s default. Automation and Code Mode shells are left untouched.
+//     Feature-detected by setup: absent ctx.event/session.synthetic/tool.transform
+//     leaves older hosts byte-for-byte on their previous paths.
+// ---------------------------------------------------------------------------
+
+const SHELL_EXCERPT_MAX = 4000
+const SHELL_OUTPUT_GRACE_MS = 50 // fast-command coalescing only, never an execution-time guess
+const SHELL_OUTPUT_POLL_MS = 250 // output-file observation tick only, never a command timeout
+const SHELL_ENTRIES_MAX = 500
+const SHELL_PENDING_MAX = 500
+const SHELL_NOTICE_DESC = "harness shell monitor"
+
+/** Only a clean exited status with code 0 is success. */
+function shellExitIsError(exit: unknown, status: unknown): boolean {
+  return !(status === "exited" && exit === 0)
+}
+
+/** Which notice a shell state calls for ("" = wait for output/exit). */
+function shellTriggerKind(state: { status?: unknown; exit?: unknown; hasOutput?: unknown }): "output" | "error" | "done" | "" {
+  const status = state?.status
+  if (status === "exited" || status === "timeout" || status === "killed") {
+    return shellExitIsError(state?.exit, status) ? "error" : "done"
+  }
+  return state?.hasOutput === true ? "output" : ""
+}
+
+/**
+ * Patch the host shell timeout and report how the wrapper should monitor.
+ * Host compute: `we = "timeout" in input ? input.timeout : undefined` then
+ * `Ie = ... Math.min(we || 120000, 600000)`; `we || 120000` makes timeout:0
+ * still wait 120s, while a negative timeout (-1) is truthy and the foreground
+ * wait path only backgrounds when waitTimeout > 0. So -1 waits until settle
+ * with no execution-time timeout guess. Automation and Code Mode shells are
+ * skipped untouched; background shells keep their own host timeout.
+ */
+function shellTimeoutPatch(input: Rec, context: Rec | undefined): { input: Rec; monitor: "foreground" | "background" | "skip" } {
+  if (context?.automation !== undefined || context?.codemode === true) {
+    return { input, monitor: "skip" }
+  }
+  if (input?.background === true) {
+    return { input, monitor: "background" }
+  }
+  return { input: { ...(input ?? {}), timeout: -1 }, monitor: "foreground" }
+}
+
+function shellBoundExcerpt(excerpt: unknown): string {
+  const s = String(excerpt ?? "")
+  return s.length > SHELL_EXCERPT_MAX ? `${s.slice(0, SHELL_EXCERPT_MAX - 1)}…` : s
+}
+
+/** Concise, deterministic synthetic-notice text for one shell monitor event. */
+function shellNoticeText(info: Rec, kind: "output" | "error" | "done", excerpt: string): string {
+  const id = String(info?.id ?? "shell")
+  const command = String(info?.command ?? "")
+  const file = String(info?.file ?? "")
+  const status = String(info?.status ?? "")
+  const exit = info?.exit
+  const body = shellBoundExcerpt(excerpt)
+  if (kind === "output") {
+    const lines = [
+      `Shell ${id} is still running: ${command}`,
+      `First output:\n${body || "(no output yet)"}`,
+      file ? `Output file: ${file}` : "",
+      "The shell keeps running; you will be notified when it exits.",
+    ]
+    return lines.filter((line) => line !== "").join("\n")
+  }
+  if (kind === "error") {
+    let reason: string
+    if (status === "exited" && typeof exit === "number") reason = `exited with code ${exit}`
+    else if (typeof exit === "number") reason = `status ${status || "error"}, exit code ${exit}`
+    else reason = `status ${status || "error"}`
+    const lines = [
+      `Shell ${id} failed (${reason}): ${command}`,
+      body ? `Output:\n${body}` : "",
+    ]
+    return lines.filter((line) => line !== "").join("\n")
+  }
+  const exitCode = typeof exit === "number" ? exit : 0
+  const lines = [
+    `Shell ${id} finished with exit code ${exitCode}: ${command}`,
+    body ? `Output:\n${body}` : "",
+  ]
+  return lines.filter((line) => line !== "").join("\n")
+}
+
+/** Build a host-compatible shell tool result from observed shell state. */
+function shellResultWithOutput(info: Rec, kind: "output" | "error" | "done", excerpt: string): Rec {
+  const id = info?.id
+  const file = info?.file
+  const started = Number(info?.time?.started)
+  const completedRaw = info?.time?.completed
+  const completed = typeof completedRaw === "number" && Number.isFinite(completedRaw) ? completedRaw : Date.now()
+  let wallTimeSeconds = 0
+  if (Number.isFinite(started) && started > 0 && Number.isFinite(completed)) {
+    const wall = (completed - started) / 1000
+    if (Number.isFinite(wall) && wall > 0) wallTimeSeconds = Math.round(wall * 1000) / 1000
+  }
+  const output: Rec = {
+    output: shellBoundExcerpt(excerpt),
+    exitCode: kind === "output" ? null : (typeof info?.exit === "number" ? info.exit : null),
+    truncated: false,
+    wallTimeSeconds,
+  }
+  if (file) output.fullOutputPath = file
+  if (info?.pid !== undefined && info?.pid !== null) output.pid = info.pid
+  if (kind === "output") {
+    output.shellID = id
+  } else {
+    if (info?.signal !== undefined) output.signal = info.signal
+    if (info?.killed !== undefined) output.killed = info.killed
+  }
+  let metadata: Rec
+  if (kind === "output") {
+    metadata = { status: info?.status || "running", shellID: id }
+  } else {
+    metadata = { status: info?.status || (kind === "done" ? "exited" : "error") }
+    if (typeof info?.exit === "number") metadata.exitCode = info.exit
+  }
+  return {
+    output,
+    content: [{ type: "text", text: shellNoticeText(info, kind, excerpt) }],
+    metadata,
+  }
+}
+
+interface ShellOutputHit {
+  entry: ShellEntry
+  info: Rec
+  excerpt: string
+}
+
+interface ShellPending {
+  sessionID: string
+  callID: string
+  contextCallID: string
+  command: string
+  mode: "foreground" | "background"
+  correlated: boolean
+  removed: boolean
+  resolveOutput?: (hit: ShellOutputHit) => void
+  entry?: ShellEntry
+  createdAt: number
+}
+
+interface ShellEntry {
+  id: string
+  info: Rec
+  file: string
+  sessionID: string
+  callID: string
+  command: string
+  mode: "foreground" | "background"
+  foreground: boolean
+  notified: boolean
+  outputTriggered: boolean
+  earlyReturned: boolean
+  terminal: boolean
+  terminalNoticeSent: boolean
+  lastExcerpt: string
+  outputResolve?: (hit: ShellOutputHit) => void
+  watcher?: any
+  pollTimer?: any
+}
+
+const shellEntries = new Map<string, ShellEntry>()
+const shellPendingByCall = new Map<string, ShellPending>()
+const shellPendingBySession = new Map<string, ShellPending[]>()
+const shellPendingOrder: ShellPending[] = []
+
+function unregisterShellPending(pending: ShellPending | undefined | null): void {
+  if (!pending) return
+  pending.removed = true
+  if (pending.callID && shellPendingByCall.get(pending.callID) === pending) shellPendingByCall.delete(pending.callID)
+  const list = shellPendingBySession.get(pending.sessionID)
+  if (list) {
+    const idx = list.indexOf(pending)
+    if (idx >= 0) list.splice(idx, 1)
+    if (!list.length) shellPendingBySession.delete(pending.sessionID)
+  }
+  const orderIdx = shellPendingOrder.indexOf(pending)
+  if (orderIdx >= 0) shellPendingOrder.splice(orderIdx, 1)
+}
+
+function registerShellPending(pending: ShellPending): void {
+  if (pending.callID && !shellPendingByCall.has(pending.callID)) shellPendingByCall.set(pending.callID, pending)
+  let list = shellPendingBySession.get(pending.sessionID)
+  if (!list) {
+    list = []
+    shellPendingBySession.set(pending.sessionID, list)
+  }
+  list.push(pending)
+  shellPendingOrder.push(pending)
+  while (shellPendingOrder.length > SHELL_PENDING_MAX) {
+    const oldest = shellPendingOrder[0]
+    if (!oldest) break
+    unregisterShellPending(oldest)
+  }
+}
+
+function matchShellPending(sessionID: string, callID: string, command: string): ShellPending | null {
+  if (!sessionID) return null
+  if (callID) {
+    const direct = shellPendingByCall.get(callID)
+    if (
+      direct &&
+      !direct.removed &&
+      direct.sessionID === sessionID &&
+      (direct.callID === callID || direct.contextCallID === callID)
+    ) return direct
+  }
+  const list = shellPendingBySession.get(sessionID) ?? []
+  if (callID) {
+    const byCall = list.find((p) => !p.removed && (p.callID === callID || p.contextCallID === callID))
+    if (byCall) return byCall
+  }
+  return list.find((p) => !p.removed && p.command === command) ?? null
+}
+
+function stopShellObservation(entry: ShellEntry): void {
+  if (entry.watcher) {
+    try { entry.watcher.close?.() } catch { /* watcher already closed */ }
+    entry.watcher = undefined
+  }
+  if (entry.pollTimer) {
+    try { clearInterval(entry.pollTimer) } catch { /* timer already cleared */ }
+    entry.pollTimer = undefined
+  }
+}
+
+function dropShellEntry(entry: ShellEntry | undefined | null): void {
+  if (!entry) return
+  stopShellObservation(entry)
+  entry.outputResolve = undefined
+  if (shellEntries.get(entry.id) === entry) shellEntries.delete(entry.id)
+}
+
+function addShellEntry(entry: ShellEntry): void {
+  shellEntries.set(entry.id, entry)
+  while (shellEntries.size > SHELL_ENTRIES_MAX) {
+    let victim: ShellEntry | undefined
+    for (const candidate of shellEntries.values()) {
+      if (candidate === entry) continue
+      // Never evict an entry with a live foreground output waiter; oldest
+      // terminal/notified entries are the only reclaimable ones.
+      if (!candidate.outputResolve && (candidate.terminal || candidate.notified)) {
+        victim = candidate
+        break
+      }
+    }
+    if (!victim) break
+    dropShellEntry(victim)
+  }
+}
+
+async function readShellExcerpt(file: string): Promise<string> {
+  if (!file) return ""
+  try {
+    const fsp: any = await import("node:fs/promises")
+    const fh = await fsp.open(file, "r")
+    try {
+      const buf = new Uint8Array(SHELL_EXCERPT_MAX)
+      const res = await fh.read(buf, 0, SHELL_EXCERPT_MAX, 0)
+      const n = Math.max(0, Math.min(Number(res?.bytesRead ?? 0) || 0, SHELL_EXCERPT_MAX))
+      return new TextDecoder().decode(buf.subarray(0, n))
+    } finally {
+      try { await fh.close() } catch { /* already closed */ }
+    }
+  } catch {
+    return ""
+  }
+}
+
+async function sendShellSynthetic(ctx: Rec, log: (m: string) => void, payload: Rec): Promise<void> {
+  try {
+    if (typeof ctx?.session?.synthetic !== "function") return
+    await ctx.session.synthetic(payload)
+  } catch (e) {
+    log(`shell monitor synthetic failed: ${short(e)}`)
+  }
+}
+
+async function onShellOutput(ctx: Rec, log: (m: string) => void, entry: ShellEntry): Promise<void> {
+  if (entry.terminal || entry.outputTriggered) return
+  entry.outputTriggered = true
+  stopShellObservation(entry)
+  const excerpt = await readShellExcerpt(entry.file)
+  if (entry.terminal) return
+  entry.lastExcerpt = excerpt
+  if (entry.foreground) {
+    const resolve = entry.outputResolve
+    entry.outputResolve = undefined
+    if (resolve) {
+      try { resolve({ entry, info: entry.info, excerpt }) } catch { /* waiter gone */ }
+    }
+    return
+  }
+  if (entry.notified) return
+  entry.notified = true
+  await sendShellSynthetic(ctx, log, {
+    sessionID: entry.sessionID,
+    text: shellNoticeText(entry.info, "output", excerpt),
+    description: SHELL_NOTICE_DESC,
+    metadata: { harnessShell: entry.id, trigger: "output" },
+  })
+}
+
+async function startShellObservation(ctx: Rec, log: (m: string) => void, entry: ShellEntry): Promise<void> {
+  const file = entry.file
+  if (!file || entry.terminal || entry.outputTriggered) return
+  let fs: any
+  let fsp: any
+  let path: any
+  try {
+    ;[fs, fsp, path] = await Promise.all([
+      import("node:fs"),
+      import("node:fs/promises"),
+      import("node:path"),
+    ])
+  } catch (e) {
+    log(`shell monitor fs unavailable: ${short(e)}`)
+    return
+  }
+  if (entry.terminal || entry.outputTriggered) return
+  let fileExists = false
+  let initialSize = 0
+  try {
+    const st = await fsp.stat(file)
+    fileExists = true
+    initialSize = Number(st?.size ?? 0) || 0
+  } catch {
+    fileExists = false
+  }
+  if (entry.terminal || entry.outputTriggered) return
+  if (initialSize > 0) {
+    await onShellOutput(ctx, log, entry)
+    return
+  }
+  let checking = false
+  const check = async (): Promise<void> => {
+    if (entry.terminal || entry.outputTriggered || checking) return
+    checking = true
+    try {
+      const st = await fsp.stat(file)
+      if (Number(st?.size ?? 0) > 0) await onShellOutput(ctx, log, entry)
+    } catch {
+      /* file may not exist yet (ENOENT) */
+    } finally {
+      checking = false
+    }
+  }
+  try {
+    const timer = setInterval(() => { void check() }, SHELL_OUTPUT_POLL_MS)
+    if (timer && typeof (timer as any).unref === "function") (timer as any).unref()
+    entry.pollTimer = timer
+  } catch {
+    /* poll fallback is best-effort */
+  }
+  try {
+    const target = fileExists ? file : path.dirname(file)
+    const watcher = fs.watch(target, () => { void check() })
+    if (watcher && typeof watcher.on === "function") watcher.on("error", () => {})
+    entry.watcher = watcher
+  } catch {
+    /* parent directory may not exist yet; poll fallback still observes size */
+  }
+  // Close the stat→watch window: output can land before the watcher attaches.
+  void check()
+}
+
+function onShellCreated(ctx: Rec, log: (m: string) => void, data: Rec): void {
+  const info: Rec | undefined = data?.info
+  if (!info || typeof info !== "object") return
+  const id = String(info.id ?? "").trim()
+  if (!id) return
+  const metadata: Rec = info.metadata && typeof info.metadata === "object" ? info.metadata : {}
+  const sessionID = String(metadata.sessionID ?? "")
+  const callID = String(metadata.callID ?? "")
+  const command = String(info.command ?? "")
+  const pending = matchShellPending(sessionID, callID, command)
+  if (!pending) return
+  pending.correlated = true
+  const entry: ShellEntry = {
+    id,
+    info,
+    file: String(info.file ?? ""),
+    sessionID: pending.sessionID,
+    callID: callID || pending.callID,
+    command: pending.command || command,
+    mode: pending.mode,
+    foreground: pending.mode === "foreground",
+    notified: false,
+    outputTriggered: false,
+    earlyReturned: false,
+    terminal: false,
+    terminalNoticeSent: false,
+    lastExcerpt: "",
+    outputResolve: pending.resolveOutput,
+  }
+  pending.entry = entry
+  unregisterShellPending(pending)
+  addShellEntry(entry)
+  void startShellObservation(ctx, log, entry).catch((e) => {
+    log(`shell monitor observation failed: ${short(e)}`)
+  })
+}
+
+async function onShellExited(ctx: Rec, log: (m: string) => void, data: Rec): Promise<void> {
+  const id = String(data?.id ?? "")
+  if (!id) return
+  const entry = shellEntries.get(id)
+  if (!entry) return
+  stopShellObservation(entry)
+  const exit = data?.exit !== undefined ? data.exit : entry.info?.exit
+  const status = String(data?.status || "exited")
+  entry.info = {
+    ...entry.info,
+    status,
+    ...(exit !== undefined ? { exit } : {}),
+    time: { ...(entry.info?.time ?? {}), completed: Date.now() },
+  }
+  entry.terminal = true
+  entry.outputResolve = undefined
+  if (entry.foreground && entry.earlyReturned && !entry.terminalNoticeSent && entry.sessionID) {
+    entry.terminalNoticeSent = true
+    let excerpt = await readShellExcerpt(entry.file)
+    if (!excerpt) excerpt = entry.lastExcerpt
+    const kind = shellExitIsError(exit, status) ? "error" : "done"
+    await sendShellSynthetic(ctx, log, {
+      sessionID: entry.sessionID,
+      text: shellNoticeText(entry.info, kind, excerpt),
+      description: SHELL_NOTICE_DESC,
+      metadata: { harnessShell: id, trigger: "exit", exit: exit ?? null, status },
+    })
+  }
+  dropShellEntry(entry)
+}
+
+async function onShellDeleted(ctx: Rec, log: (m: string) => void, data: Rec): Promise<void> {
+  const id = String(data?.id ?? "")
+  if (!id) return
+  const entry = shellEntries.get(id)
+  if (!entry) return
+  stopShellObservation(entry)
+  const prevStatus = String(entry.info?.status ?? "")
+  const status = prevStatus && prevStatus !== "running" ? prevStatus : "killed"
+  const exit = entry.info?.exit
+  entry.info = { ...entry.info, status, ...(exit !== undefined ? { exit } : {}) }
+  entry.terminal = true
+  entry.outputResolve = undefined
+  if (entry.foreground && entry.earlyReturned && !entry.terminalNoticeSent && entry.sessionID) {
+    entry.terminalNoticeSent = true
+    const kind = shellExitIsError(exit, status) ? "error" : "done"
+    await sendShellSynthetic(ctx, log, {
+      sessionID: entry.sessionID,
+      text: shellNoticeText(entry.info, kind, entry.lastExcerpt),
+      description: SHELL_NOTICE_DESC,
+      metadata: { harnessShell: id, trigger: "exit", exit: exit ?? null, status },
+    })
+  }
+  dropShellEntry(entry)
+}
+
+async function applyShellEvent(ctx: Rec, log: (m: string) => void, event: Rec): Promise<void> {
+  const type = String(event?.type ?? "")
+  const data: Rec = event?.data && typeof event.data === "object" ? event.data : (event ?? {})
+  if (type === "shell.created") return onShellCreated(ctx, log, data)
+  if (type === "shell.exited") return onShellExited(ctx, log, data)
+  if (type === "shell.deleted") return onShellDeleted(ctx, log, data)
+}
+
+function subscribeShellMonitor(ctx: Rec, log: (m: string) => void): boolean {
+  try {
+    if (typeof ctx?.event?.subscribe !== "function") return false
+    const controller = new AbortController()
+    const stream = ctx.event.subscribe({
+      types: ["shell.created", "shell.exited", "shell.deleted"],
+      signal: controller.signal,
+    })
+    const consume = async (iterable: any): Promise<void> => {
+      if (!iterable) return
+      const resolved = typeof iterable.then === "function" ? await iterable : iterable
+      if (!resolved) return
+      if (
+        typeof resolved[Symbol.asyncIterator] !== "function" &&
+        typeof resolved[Symbol.iterator] !== "function"
+      ) return
+      for await (const event of resolved) {
+        try {
+          await applyShellEvent(ctx, log, event)
+        } catch (e) {
+          log(`shell monitor event failed: ${short(e)}`)
+        }
+      }
+    }
+    void consume(stream).catch((e: unknown) => {
+      log(`shell monitor subscription ended: ${short(e)}`)
+    })
+    return true
+  } catch (e) {
+    log(`shell monitor subscription failed: ${short(e)}`)
+    return false
+  }
+}
+
+async function installShellMonitorTool(ctx: Rec, log: (m: string) => void): Promise<boolean> {
+  try {
+    if (typeof ctx?.tool?.transform !== "function") return false
+    await ctx.tool.transform((editor: Rec) => {
+      try {
+        if (typeof editor?.update !== "function") return
+        editor.update("shell", (tool: Rec) => {
+          if (!tool || typeof tool !== "object") return
+          const orig = tool.execute
+          if (typeof orig !== "function") return
+          tool.execute = async (input: Rec, context?: Rec) => {
+            let patched: { input: Rec; monitor: "foreground" | "background" | "skip" }
+            try {
+              patched = shellTimeoutPatch(input, context)
+            } catch (e) {
+              log(`shell monitor timeout patch failed: ${short(e)}`)
+              return orig(input, context)
+            }
+            if (patched.monitor === "skip") return orig(input, context)
+            const patchedInput = patched.input
+            const mode = patched.monitor
+
+            let sessionID = ""
+            let callID = ""
+            let contextCallID = ""
+            let command = ""
+            let triggerResolve: ((hit: ShellOutputHit) => void) | undefined
+            let triggerPromise: Promise<ShellOutputHit> | undefined
+            let pending: ShellPending | undefined
+            try {
+              sessionID = String(context?.sessionID ?? "")
+              callID = String(context?.id ?? context?.callID ?? "")
+              contextCallID = String(context?.callID ?? context?.id ?? "")
+              command = String(input?.command ?? "")
+              if (!sessionID) return orig(patchedInput, context)
+              if (mode === "foreground") {
+                triggerPromise = new Promise((resolve) => { triggerResolve = resolve })
+              }
+              pending = {
+                sessionID,
+                callID,
+                contextCallID,
+                command,
+                mode,
+                correlated: false,
+                removed: false,
+                resolveOutput: triggerResolve,
+                createdAt: Date.now(),
+              }
+              registerShellPending(pending)
+            } catch (e) {
+              log(`shell monitor registration failed: ${short(e)}`)
+              unregisterShellPending(pending)
+              return orig(patchedInput, context)
+            }
+
+            if (mode === "background") {
+              try {
+                const result = await Promise.resolve().then(() => orig(patchedInput, context))
+                if (pending && !pending.correlated) {
+                  const shellID = result?.output?.shellID ?? result?.metadata?.shellID ?? result?.shellID
+                  if (!shellID) unregisterShellPending(pending)
+                }
+                return result
+              } catch (e) {
+                unregisterShellPending(pending)
+                if (pending?.entry) dropShellEntry(pending.entry)
+                throw e
+              }
+            }
+
+            const origPromise = Promise.resolve().then(() => orig(patchedInput, context))
+            const triggerP = triggerPromise as Promise<ShellOutputHit>
+            const winner = await Promise.race([
+              origPromise.then(
+                (v) => ({ kind: "orig" as const, ok: true as const, v }),
+                (e) => ({ kind: "orig" as const, ok: false as const, e }),
+              ),
+              triggerP.then((t) => ({ kind: "trigger" as const, t })),
+            ])
+            if (winner.kind === "orig") {
+              unregisterShellPending(pending)
+              if (pending?.entry) dropShellEntry(pending.entry)
+              if (!winner.ok) throw winner.e
+              return winner.v
+            }
+            const hit = winner.t
+            const settled = await (async () => {
+              let graceTimer: any
+              try {
+                return await Promise.race([
+                  origPromise.then(
+                    (v) => ({ ok: true as const, v }),
+                    (e) => ({ ok: false as const, e }),
+                  ),
+                  new Promise<{ kind: "grace" }>((resolve) => {
+                    graceTimer = setTimeout(() => resolve({ kind: "grace" }), SHELL_OUTPUT_GRACE_MS)
+                    if (graceTimer && typeof graceTimer.unref === "function") graceTimer.unref()
+                  }),
+                ])
+              } finally {
+                if (graceTimer) {
+                  try { clearTimeout(graceTimer) } catch { /* already fired */ }
+                }
+              }
+            })()
+            if ("ok" in settled) {
+              unregisterShellPending(pending)
+              if (pending?.entry) dropShellEntry(pending.entry)
+              if (!settled.ok) throw settled.e
+              return settled.v
+            }
+            // Grace elapsed: return an early running result; the original
+            // promise keeps running and its exit drives the terminal synthetic.
+            unregisterShellPending(pending)
+            origPromise.catch(() => {})
+            try {
+              const entry = hit.entry
+              if (entry) {
+                if (entry.terminal) {
+                  dropShellEntry(entry)
+                  const kind = shellExitIsError(entry.info?.exit, entry.info?.status) ? "error" : "done"
+                  let excerpt = await readShellExcerpt(entry.file)
+                  if (!excerpt) excerpt = entry.lastExcerpt || hit.excerpt
+                  return shellResultWithOutput(entry.info, kind, excerpt)
+                }
+                entry.earlyReturned = true
+              }
+              return shellResultWithOutput(hit.info, "output", hit.excerpt)
+            } catch (e) {
+              log(`shell monitor early return failed: ${short(e)}`)
+              return await origPromise
+            }
+          }
+        })
+      } catch (e) {
+        log(`shell monitor tool transform failed: ${short(e)}`)
+      }
+    })
+    return true
+  } catch (e) {
+    log(`shell monitor tool transform failed: ${short(e)}`)
+    return false
+  }
+}
+
 function workerName(input: Rec): string {
   for (const k of ["description", "prompt", "agent", "subagent_type", "category"]) {
     const v = String(input?.[k] ?? "").replace(/\s+/g, " ").trim()
@@ -4080,6 +4739,27 @@ const HarnessPlugin = {
     }
     NATIVE_JOBS_ACTIVE = false
     if (subscribeNativeJobs(ctx, directory, log)) NATIVE_JOBS_ACTIVE = true
+
+    // Shell execution monitor (7c): gated on the whole v2.6.7+ surface so
+    // older hosts/tests without event+synthetic+tool.transform see no extra
+    // subscription or transform. Failures stay inside the monitor.
+    if (
+      typeof ctx?.event?.subscribe === "function" &&
+      typeof ctx?.session?.synthetic === "function" &&
+      typeof ctx?.tool?.transform === "function"
+    ) {
+      try {
+        if (subscribeShellMonitor(ctx, log)) {
+          try {
+            await installShellMonitorTool(ctx, log)
+          } catch (e) {
+            log(`shell monitor tool install failed: ${short(e)}`)
+          }
+        }
+      } catch (e) {
+        log(`shell monitor setup failed: ${short(e)}`)
+      }
+    }
 
     // Secret Broker: load user config, fail-open
     try {
@@ -4917,5 +5597,5 @@ const HarnessPlugin = {
   },
 }
 
-export { detectSecretSpans, redactText, redactTextSafe, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp, condenseText, stripJsonc, isCredentialName, looksNonSecret, memSecret, recallFacts, staleInstallLine, writeUiState, writeTodos, sweepStaleWorkers, memSaveFact }
+export { detectSecretSpans, redactText, redactTextSafe, resolveSecret, resolveSecretMeta, prepareSecretExec, substituteRef, runSecret, redactToolResult, handleToolResult, redirectSystemTemp, condenseText, stripJsonc, isCredentialName, looksNonSecret, memSecret, recallFacts, staleInstallLine, writeUiState, writeTodos, sweepStaleWorkers, memSaveFact, shellExitIsError, shellTriggerKind, shellTimeoutPatch, shellNoticeText, shellResultWithOutput }
 export default HarnessPlugin

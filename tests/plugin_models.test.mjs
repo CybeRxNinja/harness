@@ -5,7 +5,8 @@ const { modelsStatusLines, autosyncGate, shellQuote, autosyncAutomation,
   automationReconcile, jobWorkerStatus, agentReachArgv, permissionShellCandidates, recallSignature,
   recallAlreadyCovered, recallNormalize, recallInSession, orderSkills, skillKey,
   dedupeSkills, pluginActive, manageNeedsConfirm, manageValidationError,
-  sweepStaleWorkers } = await import(
+  sweepStaleWorkers, shellExitIsError, shellTriggerKind, shellTimeoutPatch,
+  shellNoticeText, shellResultWithOutput } = await import(
   "../harness/plugin/harness.ts"
 );
 
@@ -362,5 +363,206 @@ describe("sweepStaleWorkers", () => {
     sweepStaleWorkers({ run() { calls += 1; } }, -1);
     assert.equal(calls, 0);
     assert.doesNotThrow(() => sweepStaleWorkers({ run() { throw new Error("busy"); } }, 60));
+  });
+});
+
+describe("shell execution monitor exit classification", () => {
+  it("treats only status exited with code 0 as success", () => {
+    assert.equal(shellExitIsError(0, "exited"), false);
+    for (const [exit, status] of [
+      [1, "exited"], [2, "exited"], [-1, "exited"],
+      [0, "timeout"], [0, "killed"], [0, "running"], [0, undefined],
+      [0, "other"], [undefined, "exited"], [null, "exited"], [3, "killed"],
+    ]) {
+      assert.equal(shellExitIsError(exit, status), true, `${exit}/${status}`);
+    }
+  });
+});
+
+describe("shell execution monitor trigger kind", () => {
+  it("maps terminal statuses to error/done and running output to output", () => {
+    const kind = (status, exit, hasOutput) => shellTriggerKind({ status, exit, hasOutput });
+    assert.equal(kind("exited", 0, false), "done");
+    assert.equal(kind("exited", 0, true), "done");
+    assert.equal(kind("exited", 2, false), "error");
+    assert.equal(kind("exited", 2, true), "error");
+    assert.equal(kind("exited", undefined, false), "error");
+    assert.equal(kind("timeout", 0, false), "error");
+    assert.equal(kind("timeout", undefined, true), "error");
+    assert.equal(kind("killed", 0, false), "error");
+    assert.equal(kind("killed", undefined, true), "error");
+    assert.equal(kind("running", undefined, true), "output");
+    assert.equal(kind("running", 0, true), "output");
+    assert.equal(kind("running", 0, false), "");
+    assert.equal(kind("running", undefined, false), "");
+    assert.equal(kind("running", undefined, undefined), "");
+    assert.equal(kind(undefined, undefined, true), "output");
+    assert.equal(kind(undefined, undefined, false), "");
+  });
+});
+
+describe("shell execution monitor timeout patch", () => {
+  it("leaves automation and codemode inputs untouched and skips the monitor", () => {
+    const input = { command: "x", timeout: 30000 };
+    for (const context of [
+      { automation: { id: "aut_1" } },
+      { automation: true },
+      { automation: {} },
+      { codemode: true },
+    ]) {
+      const r = shellTimeoutPatch(input, context);
+      assert.equal(r.monitor, "skip", JSON.stringify(context));
+      assert.equal(r.input, input);
+      assert.equal(r.input.timeout, 30000);
+    }
+  });
+
+  it("marks background calls without touching the timeout", () => {
+    const input = { command: "serve", background: true, timeout: 30000 };
+    const r = shellTimeoutPatch(input, { sessionID: "ses", id: "call" });
+    assert.equal(r.monitor, "background");
+    assert.equal(r.input.command, "serve");
+    assert.equal(r.input.background, true);
+    assert.equal(r.input.timeout, 30000);
+    assert.equal(input.timeout, 30000);
+  });
+
+  it("copies foreground input with an unbounded timeout without mutating the caller's object", () => {
+    const input = { command: "build", timeout: 30000, cwd: "/proj" };
+    const r = shellTimeoutPatch(input, { sessionID: "ses", id: "call" });
+    assert.equal(r.monitor, "foreground");
+    assert.notEqual(r.input, input);
+    assert.equal(r.input.timeout, -1);
+    assert.equal(r.input.command, "build");
+    assert.equal(r.input.cwd, "/proj");
+    assert.equal(input.timeout, 30000);
+
+    const bare = { command: "make" };
+    const rb = shellTimeoutPatch(bare, undefined);
+    assert.equal(rb.monitor, "foreground");
+    assert.equal(rb.input.timeout, -1);
+    assert.equal("timeout" in bare, false);
+  });
+
+  it("defaults to foreground for an empty or missing context and a non-background input", () => {
+    const input = { command: "ls" };
+    assert.equal(shellTimeoutPatch(input, {}).monitor, "foreground");
+    assert.equal(shellTimeoutPatch(input, undefined).monitor, "foreground");
+    assert.equal(shellTimeoutPatch({ command: "ls", background: false }, {}).monitor, "foreground");
+  });
+});
+
+describe("shell execution monitor notices", () => {
+  const info = {
+    id: "sh_1",
+    status: "running",
+    command: "npm run build",
+    cwd: "/proj",
+    shell: "/bin/bash",
+    file: "/proj/.opencode/temp/sh_1.log",
+    metadata: { sessionID: "ses_1", callID: "call_1" },
+    time: { started: 1000 },
+  };
+
+  it("describes first output while the shell keeps running", () => {
+    const text = shellNoticeText(info, "output", "first output line");
+    assert.equal(typeof text, "string");
+    assert.ok(text.includes("sh_1"));
+    assert.ok(text.includes("npm run build"));
+    assert.match(text, /still running/i);
+    assert.ok(text.includes("first output line"));
+    assert.ok(text.includes(info.file));
+    assert.match(text, /notif/i);
+  });
+
+  it("mentions exit code and status on errors", () => {
+    const text = shellNoticeText({ ...info, status: "exited", exit: 7 }, "error", "boom");
+    assert.equal(typeof text, "string");
+    assert.match(text, /exit/i);
+    assert.ok(text.includes("7"));
+
+    const timedOut = shellNoticeText({ ...info, status: "timeout", exit: undefined }, "error", "hung");
+    assert.match(timedOut, /timeout|timed out/i);
+  });
+
+  it("mentions success or exit 0 when done", () => {
+    const text = shellNoticeText({ ...info, status: "exited", exit: 0 }, "done", "ok");
+    assert.equal(typeof text, "string");
+    assert.ok(text.includes("sh_1"));
+    assert.match(text, /success|succeed|0/i);
+  });
+
+  it("bounds an oversized excerpt to about 4000 chars and ends with an ellipsis marker", () => {
+    const long = "x".repeat(5000);
+    for (const kind of ["output", "error", "done"]) {
+      const text = shellNoticeText(info, kind, long);
+      assert.ok(text.includes("…"), `${kind} notice contains bounded-excerpt ellipsis`);
+      assert.ok(text.length <= 4300, `${kind} length ${text.length}`);
+    }
+  });
+});
+
+describe("shell execution monitor result shape", () => {
+  const info = {
+    id: "sh_res",
+    status: "running",
+    command: "npm run build",
+    cwd: "/proj",
+    shell: "/bin/bash",
+    file: "/proj/.opencode/temp/sh_res.log",
+    metadata: { sessionID: "ses_1", callID: "call_1" },
+    time: { started: 1000 },
+  };
+
+  it("returns a running shell tool result with output metadata", () => {
+    const r = shellResultWithOutput(info, "output", "first line");
+    assert.ok(Array.isArray(r.content));
+    assert.equal(r.content.length, 1);
+    assert.equal(r.content[0].type, "text");
+    assert.equal(typeof r.content[0].text, "string");
+    assert.ok(r.content[0].text.includes("sh_res"));
+    assert.ok(r.content[0].text.includes("first line"));
+
+    const o = r.output;
+    assert.equal(o.shellID, "sh_res");
+    assert.equal(o.exitCode, null);
+    assert.equal(o.truncated, false);
+    assert.equal(o.fullOutputPath, "/proj/.opencode/temp/sh_res.log");
+    assert.equal(typeof o.wallTimeSeconds, "number");
+    assert.ok(o.wallTimeSeconds >= 0);
+    assert.equal(typeof o.output, "string");
+    assert.ok(o.output.includes("first line"));
+    assert.equal(r.metadata.status, "running");
+    assert.equal(r.metadata.shellID, "sh_res");
+
+    const bare = { ...info };
+    delete bare.status;
+    assert.equal(shellResultWithOutput(bare, "output", "x").metadata.status, "running");
+  });
+
+  it("returns terminal results with exit codes and no shellID", () => {
+    const errInfo = { ...info, status: "exited", exit: 7 };
+    const err = shellResultWithOutput(errInfo, "error", "boom");
+    assert.equal(err.output.shellID, undefined);
+    assert.equal(err.output.exitCode, 7);
+    assert.equal(err.metadata.status, "exited");
+    assert.equal(err.content[0].type, "text");
+    assert.ok(err.content[0].text.includes("7"));
+    assert.match(err.content[0].text, /exit/i);
+
+    const timeoutInfo = { ...info, status: "timeout", exit: undefined };
+    const timeout = shellResultWithOutput(timeoutInfo, "error", "hung");
+    assert.equal(timeout.output.shellID, undefined);
+    assert.equal(timeout.output.exitCode, null);
+    assert.equal(timeout.metadata.status, "timeout");
+    assert.match(timeout.content[0].text, /timeout|timed out/i);
+
+    const doneInfo = { ...info, status: "exited", exit: 0 };
+    const done = shellResultWithOutput(doneInfo, "done", "all good");
+    assert.equal(done.output.shellID, undefined);
+    assert.equal(done.output.exitCode, 0);
+    assert.equal(done.metadata.status, "exited");
+    assert.equal(done.content[0].type, "text");
+    assert.match(done.content[0].text, /success|succeed|0/i);
   });
 });

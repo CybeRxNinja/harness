@@ -136,6 +136,18 @@ plugin activation. The file therefore has no imports and returns nothing; see
   applied when `workerFinished` sees that child; `workerFinished` then skips
   the detached `ctx.session.wait` race. Older hosts without the event API keep
   that fallback.
+- **Shell execution monitor.** When `ctx.event.subscribe`, `ctx.session.synthetic`
+  and `ctx.tool.transform` are all present, the plugin subscribes to
+  `shell.created`/`shell.exited`/`shell.deleted` and wraps the native `shell`
+  tool's `execute`. Foreground model shells run with `timeout: -1` (the host's
+  no-timeout sentinel: `timeout: 0` still falls back to the 120s default), so
+  there is no fixed execution-time guess; once the command's output file has
+  data the tool returns a running result immediately while the shell keeps
+  running, and the shell's eventual exit (or deletion) sends one
+  `ctx.session.synthetic` terminal notice. Background shells get a one-time
+  first-output synthetic (the host still sends its own background completion);
+  automation and Code Mode shells are left untouched. Older hosts without all
+  three APIs see no extra subscription or transform.
 
 ## The management tool (`manage`)
 
